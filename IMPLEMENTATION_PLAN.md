@@ -2,7 +2,7 @@
 
 **First milestone.** Initialize a temporary project, archive the same candidate twice, and reopen it from another process. Both submissions must retain their own provenance, share one immutable snapshot, and have matching events in SQLite and JSONL. Every later phase depends on that evidence surviving across sessions.
 
-All six phases are implemented. The original repository contained the license, a Drive snapshot workflow, and three design documents. This plan follows the [architecture blueprint](BLUEPRINT.md), the [build and verification brief](AGENT_BUILD_BRIEF.md), and the [orchestrator protocol](skill.md).
+All six phases are implemented. The original repository contained the license, a Drive snapshot workflow, and three design documents. This plan follows the [architecture blueprint](BLUEPRINT.md), the [build and verification brief](AGENT_BUILD_BRIEF.md), and the [orchestrator protocol](skills/darwinia/SKILL.md).
 
 ## Architecture and ownership
 
@@ -13,7 +13,7 @@ Build the archive first. Selection and verification can then be tested independe
 ## 1. Establish the package and durable archive
 
 - [x] Create and activate a Python 3.11+ `.venv` before installing or running project code. Add `pyproject.toml`, the `src/darwinia/` layout, the `darwinia.cli:app` entry point, a README, and ignore local runtime files. Use the exact dependency bounds in blueprint §3 and install with `pip install -e ".[dev]"`.
-- [x] Preserve the provided documents. Use the requested `BLUEPRINT.md` and `AGENT_BUILD_BRIEF.md` names for delivery, accounting for case-insensitive filesystems, and update the links above when naming changes land. Copy `skill.md` byte-for-byte to `skills/darwinia/SKILL.md`.
+- [x] Preserve the provided documents. Use the requested `BLUEPRINT.md` and `AGENT_BUILD_BRIEF.md` names for delivery, accounting for case-insensitive filesystems, and update the links above when naming changes land. Maintain a single orchestrator protocol in `skills/darwinia/SKILL.md`.
 - [x] Implement strict Pydantic v2 models and YAML loading in `models.py` and `config.py`. Validate exactly one primary objective, descriptor bins, weights, timeouts, evaluator results, candidate lineage, and agent metadata. Lock the evaluator hash once at initialization. Reopening or repeating initialization must reject a changed evaluator.
 - [x] Implement `archive.py` with SQLite WAL and the six specified tables for candidates, jobs, islands, worktrees, events, and verified facts. Snapshot files and directories under `.darwinia/blobs/<sha256>/` using stable relative paths and contents. Keep snapshots, submitted evidence, and events append-only. Record each change to operational state as an event.
 - [x] Commit events with their state changes, then serialize JSONL appends. Reconcile missing event IDs after interruption without rewriting earlier lines.
@@ -31,7 +31,7 @@ Build the archive first. Selection and verification can then be tested independe
 ## 3. Isolate worktrees and serialize verification
 
 - [x] Implement `WorktreeManager.create/list/prune` in `worktree.py`. Use `darwinia/<island>/<task_id>` branches under `.darwinia/worktrees/<task_id>`. Resolve the candidate path in the submitting checkout and the shared archive, evaluator, and broker lock through `git rev-parse --git-common-dir`.
-- [x] Record owners and lifecycle events. Prune only clean, submitted, Darwinia-managed worktrees through Git. Preserve branches by default, refuse dirty or unsubmitted trees, and never delete user files or blobs.
+- [x] Record owners and lifecycle events. Prune only submitted, Darwinia-managed worktrees through Git. Preserve branches by default and refuse dirty checkouts unless the operator passes `--force`. Keep the same path, branch and merge checks for forced pruning.
 - [x] In `broker.py`, enqueue jobs durably, prioritize smoke, proxy, then full requests, and keep FIFO order within each priority. Use the shared `FileLock` to claim work and serialize evaluator runs. Allow other clients to enqueue and inspect status while a run is active.
 - [x] Verify the locked evaluator before cache lookup and each subprocess. Raise `EvaluatorTamperedError` on mismatch. Keep the evaluator hash and per-stage results in the archive so cache coverage survives restarts. Recheck the code and evaluator hash pair under the lock so concurrent duplicates reuse results while retaining distinct submission records.
 - [x] Evaluate the snapshot through smoke → proxy → full up to the requested stage. Require one strict `EvalResult` on stdout. Stop on invalid output, failure, or timeout. Record diagnostics, job transitions, and one `stage_finished` event per attempted stage.
@@ -69,10 +69,10 @@ Build the archive first. Selection and verification can then be tested independe
 | Generation boundary | Group dispatched tasks by island and generation using the dispatch log. Update weights once when all declared tasks finish. Treat an unbatched submission as a single-task generation. | A batch of five concurrent tasks must not consume five generations of stagnation. |
 | Ranking eligibility | Use valid full results under the current evaluator for the primary front and grid. Retain partial results for diagnostics. A duplicate score vector alone gives no Pareto gain. | Smoke, proxy, and full use different instances. |
 | Genesis visibility | Use a clean base or restricted checkout that excludes Legacy solutions. Filter Genesis status, samples, autopsies, and parent ancestry. Keep Legacy–Genesis bridge details with the orchestrator and route mixed descendants to a nonquarantined island. | A normal checkout of the example would expose the Legacy solver even if sampling were filtered. |
-| Skill loading | Preserve the supplied bytes and test explicit loading separately from automatic discovery. The source begins with an unclosed front-matter delimiter. | A byte match alone cannot establish harness discovery. |
+| Skill loading | Validate the YAML header and dispatch instructions in the canonical skill. | A single copy keeps the instructions and metadata in sync. |
 
 ## Release verification
 
-1. In the activated environment, run `pytest -v`, `darwinia --help`, and `cmp skill.md skills/darwinia/SKILL.md`. Record test counts, duration, and any blueprint deviations.
+1. In the activated environment, run `pytest -v` (including `tests/test_skill.py`) and `darwinia --help`. Record test counts, duration, and any blueprint deviations.
 2. Run one live local generation in a fresh TSP copy. Check worktree creation, submission, compact JSON status, the dashboard, and cleanup. The secondary-harness check is optional. For normal sessions, document the protocol's two to three generations, scoped briefs, elite audit, and handoff separating verified facts from working beliefs.
-3. Review the eventual commit for package metadata, source, documentation, tests, the example, and the verbatim skill. Exclude local runtime state. The [Drive snapshot workflow](.github/workflows/drive-snapshot.yml) currently uses only `workflow_dispatch`. A push alone will not create or confirm a backup. Track snapshot dispatch and verification separately from the code release.
+3. Review the eventual commit for package metadata, source, documentation, tests, the example, and the canonical skill. Exclude local runtime state. The [Drive snapshot workflow](.github/workflows/drive-snapshot.yml) currently uses only `workflow_dispatch`. A push alone will not create or confirm a backup. Track snapshot dispatch and verification separately from the code release.

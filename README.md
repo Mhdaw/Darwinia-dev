@@ -61,7 +61,9 @@ darwinia mycelium bridge island-legacy island-genesis --json
 darwinia worktree prune sweep
 ```
 
-Use a new task ID for each checkout. Pruning requires a submitted tree with a clean index and no untracked or ignored files. Branches remain by default. A sampled path points at immutable archived code. Copy the file to the next task's checkout before editing. Repeat `--parent UUID` for crossover. Pass `--no-wait` to queue a submission and drain pending jobs with `darwinia broker run`. `darwinia broker status` reports queued, running, cached, completed and failed counts.
+Use a new task ID for each checkout. Pruning requires a submitted, managed worktree. By default, even an ignored Python cache blocks removal. After checking that all remaining changes are disposable, use `darwinia worktree prune sweep --force` to discard them. This preserves the archived candidate. The branch stays unless you also request `--delete-branch`, which requires the branch to be merged.
+
+A sampled path points at immutable archived code. Copy the file to the next task's checkout before editing. Repeat `--parent UUID` for crossover. Pass `--no-wait` to queue a submission and drain pending jobs with `darwinia broker run`. `darwinia broker status` reports queued, running, cached, completed and failed counts.
 
 ## Python SDK
 
@@ -85,7 +87,7 @@ Use `Workspace.init(path)` on a fresh project containing a YAML config and evalu
 
 ## Working with agents
 
-Explicitly load [the orchestrator protocol](skills/darwinia/SKILL.md) into your harness. The repository preserves the source byte-for-byte, including its nonstandard metadata header. Automatic discovery depends on the harness.
+Use [the orchestrator protocol](skills/darwinia/SKILL.md) as the single source for the agent instructions. If your harness does not discover the YAML header automatically, load that file explicitly.
 
 - Start with compact status, verified facts and the previous handoff. Give each agent only its permitted inputs. Record roles, tiers and logical IDs. Use one managed worktree per simultaneous coding task.
 - Seed existing baselines on Legacy. Genesis starts with a parentless Git commit containing the problem and verified facts. Its selection and summaries stay local to Genesis. Schedule cross-island synthesis from the primary workspace on a nonquarantined island.
@@ -98,14 +100,14 @@ Explicitly load [the orchestrator protocol](skills/darwinia/SKILL.md) into your 
 Before launching a coding batch, reserve its agent IDs in one event.
 
 ```bash
-darwinia log --type task_dispatched --role orchestrator --agent lead \
+darwinia log --type task_dispatched --role orchestrator --agent main \
   --island island-genesis --payload '{"agents":["geometry","repair"]}' --json
 ```
 
 Submissions consume matching slots in order. Progress is counted once per completed batch. Each unbatched submission is a separate generation. Seeds are generation zero. Smoke-only and proxy-only batches do not adjust weights. If an assigned agent never submits, use its ID and the generation returned in the dispatch payload to withdraw its unused slot.
 
 ```bash
-darwinia log --type task_withdrawn --role mutator --agent repair \
+darwinia log --type task_withdrawn --role orchestrator --agent repair \
   --island island-genesis --payload '{"generation":1}' --json
 ```
 
@@ -124,5 +126,6 @@ Use a fresh filename for each export. Elite bundles include ancestry, blobs and 
 
 - The evaluator receives `--candidate PATH --stage smoke|proxy|full` and emits one strict JSON result. See the [schema](BLUEPRINT.md) and [TSP contract](examples/toy_tsp/problem.md). The TSP evaluator uses fixed coordinates and seeds. Runtime is measured separately and can vary.
 - One worker holds the broker lock for a cascade. The queue prioritizes smoke, proxy and full requests in that order. Successful stages are reusable only for the same code and evaluator digests. An invalid result stops the cascade. Inspect `valid`, `stage_reached` and `failure_reason` in the returned record.
+- Single-file candidates retain their final extension through snapshots, evaluation and Mycelium transfer. Directory candidates retain their tree under `source/`. Older bundles without suffix metadata use the original `.py` convention. A project's cache identifies code by its bytes. Submitting identical bytes with conflicting extensions returns an error to prevent reusing a result from a different loader.
 - Keep `.darwinia/` out of Git. The WAL archive retains provenance and immutable snapshots. Operational state changes are logged in SQLite and mirrored to append-only JSONL. Reopening reconciles interrupted appends. Use Mycelium for sharing.
 - The [implementation plan](IMPLEMENTATION_PLAN.md) maps each phase to its tests. The [build brief](AGENT_BUILD_BRIEF.md) records the acceptance criteria. The Drive snapshot is an independent, manually dispatched workflow.

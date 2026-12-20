@@ -138,7 +138,8 @@ class WorktreeManager:
                 "SELECT * FROM worktrees" + where + " ORDER BY created_at, task_id"
             )]
 
-    def prune(self, task_id: str, delete_branch: bool = False) -> dict:
+    def prune(self, task_id: str, delete_branch: bool = False, force: bool = False) -> dict:
+        """Remove a submitted checkout. Force discards uncommitted changes and ignored files."""
         target = self._path(task_id)
         root = self.archive.root
         with self.archive.transaction() as db:
@@ -155,17 +156,18 @@ class WorktreeManager:
                 or resolve_root(target) != root
             ):
                 raise ValueError("Worktree no longer matches its managed path or branch")
-            if _git(target, "status", "--porcelain", "-z", "--ignored", "--untracked-files=all"):
+            if not force and _git(target, "status", "--porcelain", "-z", "--ignored", "--untracked-files=all"):
                 raise ValueError("Refusing to prune a dirty worktree, including ignored files")
             if delete_branch:
                 # A branch with unique commits may be the user's only copy.
                 _git(root, "merge-base", "--is-ancestor", branch, "HEAD")
-            _git(root, "worktree", "remove", str(target))
+            flags = ["--force"] if force else []
+            _git(root, "worktree", "remove", *flags, str(target))
             db.execute("UPDATE worktrees SET status='pruned' WHERE task_id=?", (task_id,))
             record["status"] = "pruned"
             self.archive.emit(
                 db, "worktree_pruned", island=record["island"],
-                agent_id=record["agent_id"], payload=record,
+                agent_id=record["agent_id"], payload={**record, "force": force},
             )
         if delete_branch:
             _git(root, "branch", "-d", "--", branch)

@@ -123,3 +123,47 @@ def test_non_git_discovery_and_invalid_names(tmp_path):
         with pytest.raises(ValueError):
             manager.create(name, "clean")
     assert manager.list() == []
+
+
+def test_force_prunes_submitted_cache_and_preserves_archive(tmp_path):
+    manager = repository(tmp_path)
+    record = manager.create("island-a", "cached")
+    tree = Path(record["path"])
+    solver = tree / "solver.py"
+    solver.write_text("answer = 42\n")
+    (tree / ".gitignore").write_text("__pycache__/\n")
+    git(tree, "add", "solver.py", ".gitignore")
+    git(tree, "commit", "-qm", "Save solver before cleanup")
+    digest = manager.archive.snapshot(solver)
+    submitted(manager, "cached")
+    cache = tree / "__pycache__" / "solver.pyc"
+    cache.parent.mkdir()
+    cache.write_bytes(b"disposable")
+    assert git(tree, "status", "--porcelain") == ""
+    with pytest.raises(ValueError, match="dirty"):
+        manager.prune("cached")
+    assert cache.is_file()
+    with pytest.raises(RuntimeError):
+        manager.prune("cached", delete_branch=True, force=True)
+    assert cache.is_file()
+    assert manager.prune("cached", force=True)["status"] == "pruned"
+    assert not tree.exists()
+    assert git(tmp_path, "branch", "--list", record["branch"])
+    assert manager.archive.blob_path(digest).read_text() == "answer = 42\n"
+    assert manager.archive.events(event_type="worktree_pruned")[-1]["payload"]["force"] is True
+
+
+def test_force_cannot_bypass_worktree_ownership(tmp_path):
+    manager = repository(tmp_path)
+    record = manager.create("island-a", "owned")
+    tree = Path(record["path"])
+    with pytest.raises(ValueError, match="submitted"):
+        manager.prune("owned", force=True)
+    with pytest.raises(ValueError, match="managed"):
+        manager.prune("not-managed", force=True)
+    submitted(manager, "owned")
+    git(tree, "switch", "-c", "different-branch")
+    with pytest.raises(ValueError, match="branch"):
+        manager.prune("owned", force=True)
+    assert tree.is_dir()
+    assert manager.list()[0]["status"] == "submitted"

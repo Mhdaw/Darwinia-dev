@@ -210,3 +210,56 @@ def test_completed_bundle_repairs_older_unverified_import(tmp_path):
     assert local.valid and local.stage_reached == "full" and local.metrics == candidate.metrics
     assert local.island == "peer"
     assert len(dest.archive.events(event_type="mycelium_result_received")) == 1
+
+
+def test_cpp_suffix_survives_transfer_and_broker_reverification(tmp_path):
+    source = workspace(tmp_path / "source")
+    file = source.archive.root / "solver.cpp"
+    file.write_text("int main() { return 0; }\n")
+    candidate = Candidate(code_sha256=source.archive.snapshot(file), island=GENESIS,
+                          valid=True, stage_reached="full", metrics={"score": 12, "time": 3},
+                          descriptors={"family": "compiled"})
+    with source.archive.transaction() as db:
+        source.archive.add_candidate(db, candidate)
+    bundle = tmp_path / "compiled.tar.gz"
+    source.export(bundle)
+    root = tmp_path / "peer"
+    root.mkdir()
+    (root / "darwinia.yaml").write_text(
+        "project_name: compiled\nobjectives: [{name: score, direction: maximize, primary: true}]\n")
+    (root / "eval.py").write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        "suffix = Path(sys.argv[2]).suffix\n"
+        "print(json.dumps(dict(stage=sys.argv[4], valid=suffix=='.cpp', metrics={'score': 1}, "
+        "descriptors={}, diagnostics={'suffix': suffix}, failure_reason=None)))\n")
+    config = lock_config(root)
+    archive = Archive(root)
+    destination = Mycelium(archive, config, Broker(archive, config))
+    assert destination.merge(bundle, reverify=True)["reverified"] == 1
+    result = archive.get_candidate(candidate.id)
+    assert result.valid and result.stage_reached == "full"
+    assert result.diagnostics == {"suffix": ".cpp"}
+    assert archive.blob_path(candidate.code_sha256).suffix == ".cpp"
+
+
+def test_legacy_bundle_without_suffix_and_single_entry_directory(tmp_path):
+    source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
+    candidate = add(source, LEGACY, 8)
+    directory = tmp_path / "code"
+    directory.mkdir()
+    (directory / "candidate.cpp").write_text("int main() {}")
+    folder = Candidate(code_sha256=source.archive.snapshot(directory), island=GENESIS,
+                       stage_reached="full", valid=True, metrics={"score": 7, "time": 4},
+                       descriptors={"family": "folder"})
+    with source.archive.transaction() as db:
+        source.archive.add_candidate(db, folder)
+    current = tmp_path / "current.tar.gz"
+    legacy = tmp_path / "legacy.tar.gz"
+    source.export(current)
+    with tarfile.open(current) as src, tarfile.open(legacy, "w:gz") as out:
+        for member in src:
+            member.pax_headers.pop("darwinia.suffix", None)
+            out.addfile(member, src.extractfile(member) if member.isfile() else None)
+    assert dest.merge(legacy)["imported"] == 2
+    assert dest.archive.blob_path(candidate.code_sha256).name == "candidate.py"
+    assert (dest.archive.blob_path(folder.code_sha256) / "candidate.cpp").is_file()

@@ -89,7 +89,16 @@ def _read_bundle(path, staging):
             if (len(parts) < 2 or parts[0] != "blobs" or parts[1] not in expected
                     or ".." in parts or "\\" in member.name):
                 raise ValueError(f"Unexpected bundle entry {member.name}")
-            dest = staging.joinpath(*parts[1:])
+            directory = staging / parts[1]
+            if member.isfile() and len(parts) == 2:
+                # v1 bundles before extension support stored all single files as Python.
+                suffix = member.pax_headers.get("darwinia.suffix", ".py")
+                if ("\\" in suffix or "/" in suffix or "\0" in suffix
+                        or Path("candidate" + suffix).suffix != suffix):
+                    raise ValueError("Invalid candidate suffix in bundle")
+                dest = directory / ("candidate" + suffix)
+            else:
+                dest = directory.joinpath("source", *parts[2:])
             if member.isdir():
                 dest.mkdir(parents=True, exist_ok=True)
             elif member.isfile():
@@ -181,7 +190,16 @@ class Mycelium:
                 source = self.archive.blob_path(digest)
                 if self.archive.digest(source) != digest:
                     raise ValueError(f"Archived blob failed integrity check: {digest}")
-                stream.add(source, arcname=f"blobs/{digest}")
+                arcname = f"blobs/{digest}"
+                if source.is_file():
+                    # Preserve the v1 tar layout, including the distinction between files
+                    # and single-entry directory blobs. PAX metadata travels with the file.
+                    member = stream.gettarinfo(str(source), arcname=arcname)
+                    member.pax_headers["darwinia.suffix"] = source.suffix
+                    with source.open("rb") as file:
+                        stream.addfile(member, file)
+                else:
+                    stream.add(source, arcname=arcname)
         report = {"path": str(out_path), "candidates": len(manifest.candidates),
                   "blobs": len(blobs), "facts": len(manifest.facts)}
         with self.archive.transaction() as db:
@@ -229,12 +247,17 @@ class Mycelium:
                 raise ValueError("Unreadable Mycelium bundle") from exc
             ordered = self._validate(manifest, target_island, reverify)
             blobs = {c.code_sha256 for c in ordered}
+            payloads = []
             for digest in blobs:
-                path = staging / digest
-                if not path.exists() or self.archive.digest(path) != digest:
+                try:
+                    path = self.archive.blob_content(staging / digest)
+                except FileNotFoundError as exc:
+                    raise ValueError(f"Missing blob: {digest}") from exc
+                if self.archive.digest(path) != digest:
                     raise ValueError(f"Missing or corrupt blob: {digest}")
-            for digest in blobs:
-                self.archive.snapshot(staging / digest)
+                payloads.append(path)
+            for path in payloads:
+                self.archive.snapshot(path)
         imported = facts = reverified = 0
         with self.archive.transaction() as db:
             # Check conflicts before committing any new candidates or job requests.

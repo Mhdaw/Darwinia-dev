@@ -112,3 +112,26 @@ def test_strict_contracts():
     with pytest.raises(ValidationError):
         EvalResult(stage="full", valid="yes", metrics={}, descriptors={}, diagnostics={},
                    failure_reason=None, typo=4)
+
+
+@pytest.mark.parametrize("suffix", [".cpp", ".cu", ".rs", ".qasm", ".py", ""])
+def test_single_file_snapshot_preserves_suffix(tmp_path, suffix):
+    archive = Archive(tmp_path)
+    path = tmp_path / ("solver" + suffix)
+    path.write_bytes(b"candidate source")
+    digest = archive.snapshot(path)
+    blob = Archive(tmp_path).blob_path(digest)
+    assert blob.name == "candidate" + suffix
+    assert blob.read_bytes() == path.read_bytes()
+    assert archive.snapshot(path) == digest
+
+
+def test_same_bytes_cannot_silently_change_loader(tmp_path):
+    archive = Archive(tmp_path)
+    path = tmp_path / "solver.cpp"
+    path.write_text("int main() {}")
+    digest = archive.snapshot(path)
+    renamed = path.rename(tmp_path / "solver.cu")
+    with pytest.raises(ValueError, match="suffix"):
+        archive.snapshot(renamed)
+    assert archive.blob_path(digest).suffix == ".cpp"

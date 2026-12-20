@@ -268,15 +268,26 @@ class Archive:
             digest.update(b"D" if entry.is_dir() else b"F" + bytes.fromhex(sha256_file(entry)))
         return digest.hexdigest()
 
+    @staticmethod
+    def blob_content(directory: Path) -> Path:
+        """Resolve the single payload in an archive or a staged Mycelium blob."""
+        entries = [
+            path for path in directory.iterdir()
+            if not path.is_symlink() and (
+                (path.name == "source" and path.is_dir())
+                or (path.name == "candidate" + path.suffix and path.is_file())
+            )
+        ]
+        if not entries:
+            raise FileNotFoundError(directory)
+        if len(entries) != 1:
+            raise ValueError(f"Ambiguous candidate blob: {directory}")
+        return entries[0]
+
     def blob_path(self, sha):
         if not re.fullmatch("[a-f0-9]{64}", sha):
             raise ValueError("Invalid snapshot digest")
-        directory = self.state / "blobs" / sha
-        for name in ("candidate.py", "source"):
-            path = directory / name
-            if path.exists():
-                return path
-        raise FileNotFoundError(directory)
+        return self.blob_content(self.state / "blobs" / sha)
 
     def snapshot(self, path):
         if self.readonly:
@@ -288,14 +299,18 @@ class Archive:
         dest = self.state / "blobs" / sha
         with FileLock(str(self.state / "blobs.lock")):
             if dest.exists():
-                if self.digest(self.blob_path(sha)) != sha:
+                stored = self.blob_path(sha)
+                if self.digest(stored) != sha:
                     raise RuntimeError("Stored snapshot differs from its address")
+                # The cache is keyed by content. Never route identical bytes to a different loader.
+                if path.is_file() and stored.suffix != path.suffix:
+                    raise ValueError(f"Identical content already archived with suffix {stored.suffix!r}")
                 return sha
             with tempfile.TemporaryDirectory(dir=self.state) as tmp:
                 stage = Path(tmp) / "blob"
                 stage.mkdir()
                 if path.is_file():
-                    target = stage / "candidate.py"
+                    target = stage / ("candidate" + path.suffix)
                     shutil.copyfile(path, target)
                 else:
                     target = stage / "source"

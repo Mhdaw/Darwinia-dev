@@ -161,9 +161,14 @@ def list_worktrees(
 
 
 @worktree.command("prune")
-def prune_worktree(task_id: str, delete_branch: bool = False, as_json: JsonFlag = False):
-    """Remove a clean, submitted worktree and retain its branch by default."""
-    _emit(Workspace.open().worktree.prune(task_id, delete_branch=delete_branch), as_json)
+def prune_worktree(
+    task_id: str,
+    delete_branch: bool = False,
+    force: Annotated[bool, typer.Option("--force", help="Discard uncommitted changes and ignored files.")] = False,
+    as_json: JsonFlag = False,
+):
+    """Remove a submitted worktree and retain its branch by default."""
+    _emit(Workspace.open().worktree.prune(task_id, delete_branch=delete_branch, force=force), as_json)
 
 
 @broker.command("status")

@@ -1,6 +1,7 @@
 ---
-
-## name: darwinia description: Harness-agnostic evolutionary algorithmic discovery orchestrator. Use whenever running, managing, or bootstrapping a Darwinia evolutionary optimization project across verifiable, quantifiable tasks.
+name: darwinia
+description: Harness-agnostic evolutionary algorithmic discovery orchestrator. Use whenever running, managing, or bootstrapping a Darwinia evolutionary optimization project across verifiable, quantifiable tasks.
+---
 
 # Darwinia Evolutionary Orchestrator Protocol
 
@@ -67,6 +68,14 @@ Read `directed_weight` and `stagnation_count` from `darwinia status`:
 
 Before dispatching parallel coding subagents, invoke a `mid`-tier **Maintenance / Ops** subagent (or run `darwinia worktree create`) to spin up one clean isolated worktree per coding task and verify the `.venv` is ready.
 
+The Main Orchestrator must reserve each parallel batch **before any agent starts**. Run this once per island with the distinct logical IDs of the agents expected to submit. Replace the placeholders with actual values and supply a valid JSON list.
+
+```bash
+darwinia log --type task_dispatched --island <island> --role orchestrator --agent main --payload '{"agents": ["agent_1", "agent_2"]}'
+```
+
+Record the returned `payload.generation`. Use the same island and agent IDs in the submission commands. Each batch counts as one generation, so parallel submissions cannot advance the stagnation window independently. Leave non-submitting roles out of the list.
+
 ### Step 4: Dispatch Typed Subagents in Parallel
 
 Give each subagent:
@@ -76,12 +85,20 @@ Give each subagent:
 3. The **Submission Command**: instruct coding subagents to submit from inside their worktree via: `darwinia submit <path> --island <island> --track <directed|mathematical|crossover> --role <role> --tier <frontier|mid> --agent <agent_id> --parent <id> --hypothesis "<dense 1-sentence hypothesis>" --delta "<dense structural change>" --stage full` (The Verification Broker automatically resolves the shared root archive, queues, deduplicates, cascades `smoke` → `proxy` → `full`, and logs full telemetry.)
 4. The **Mandatory Output Format**: every subagent must reply *only* with the matching Dense Scaffolding Card from Section 6.
 
+If a reserved agent aborts **without submitting**, the Main Orchestrator must release its slot. Use the aborted agent's ID and the integer generation returned in Step 3. Check `pending_dispatches` in `darwinia status --compact --json` if needed.
+
+```bash
+darwinia log --type task_withdrawn --island <island> --role orchestrator --agent <aborted_agent> --payload '{"generation": <gen>}'
+```
+
+A submitted job that fails verification already counts as finished. Never withdraw that slot. A batch closes when every reserved agent has a terminal job or a withdrawal.
+
 ### Step 5: Collect Cards, Audit Elites & Clean Up
 
 * Read *only* the returned Dense Scaffolding Cards and `darwinia status --compact --json`.
 * If a new global best appears, dispatch an **Adversarial Auditor** before treating it as a trusted anchor.
 * Check `darwinia mycelium bridge island-legacy island-genesis --json`; if a bridge pair surfaces, schedule a **Crossover Synthesizer** in the next generation.
-* Dispatch **Maintenance / Ops** (`mid`) to prune completed worktrees (`darwinia worktree prune`) so disk/branches stay clean while archived blobs remain immutable.
+* Dispatch **Maintenance / Ops** (`mid`) to prune completed worktrees (`darwinia worktree prune`) after checking for unsaved work. Use `darwinia worktree prune <task_id> --force` only when all remaining changes and scratch files are disposable. Archived candidate snapshots survive pruning.
 
 ### Step 6: Synthesize & Clean Exit
 
