@@ -1,0 +1,102 @@
+name: Drive Snapshot
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: 'Snapshot reason / trigger notes'
+        required: false
+        default: 'On-demand cloud repository snapshot'
+
+concurrency:
+  group: drive-snapshot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  drive_snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Full Git Tree
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate Agent-Friendly Logs & Mirror Package
+        env:
+          repo_full_name: ${{ github.repository }}
+          branch_ref: ${{ github.ref }}
+          commit_sha: ${{ github.sha }}
+          trigger_reason: ${{ inputs.reason || 'Manual snapshot' }}
+        run: |
+          mkdir -p sync_payload/commit_logs
+
+          # 1. Generate an index of recent commits
+          {
+            echo "=== RECENT COMMITS INDEX ==="
+            echo "Repository: ${repo_full_name}"
+            echo "Branch/Ref: ${branch_ref}"
+            echo "Latest Commit: ${commit_sha}"
+            echo "Trigger Reason: ${trigger_reason}"
+            echo "Generated on: $(date -u)"
+            echo ""
+            git log -n 50 --date=format:'%Y-%m-%d_%H-%M-%S' --pretty=format:"%cd %h %H - %an: %s"
+          } > sync_payload/commit_logs/RECENT_COMMITS_INDEX.txt
+
+          # 2. Generate individual commit log files: <Date-of-commit>-<commit-id>.txt
+          git log -n 50 --date=format:'%Y-%m-%d_%H-%M-%S' --pretty=format:"%cd %h %H" | while read -r date_str short_hash full_hash; do
+            if [ -n "$date_str" ] && [ -n "$short_hash" ]; then
+              git show --stat -p "$full_hash" > "sync_payload/commit_logs/${date_str}-${short_hash}.txt"
+            fi
+          done
+
+          # 3. Package complete Git bundle (full history & branches)
+          git bundle create sync_payload/git_bundle.bundle --all
+
+          # 4. Copy clean working directory files so Gemini/Agents can read the code directly
+          mkdir -p sync_payload/files
+          rsync -av \
+            --exclude='.git' \
+            --exclude='sync_payload' \
+            --exclude='.venv' \
+            --exclude='__pycache__' \
+            --exclude='*.pyc' \
+            --exclude='.pytest_cache' \
+            --exclude='.ruff_cache' \
+            --exclude='.mypy_cache' \
+            --exclude='.DS_Store' \
+            --exclude='archive' \
+            --exclude='deprecated' \
+            --exclude='build' \
+            --exclude='dist' \
+            --exclude='*.egg-info' \
+            --exclude='submissions' \
+            --exclude='artifacts' \
+            --exclude='workspaces' \
+            --exclude='logs' \
+            . sync_payload/files/
+
+      - name: Install Rclone
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rclone
+
+      - name: Configure Rclone
+        env:
+          rclone_config_data: ${{ secrets.RCLONE_CONFIG }}
+        run: |
+          mkdir -p ~/.config/rclone
+          # Critical: Use Python to prevent shell quote stripping on OAuth JSON tokens
+          python3 -c "import os, sys; cfg = os.environ.get('rclone_config_data', ''); sys.exit('Missing RCLONE_CONFIG secret') if not cfg.strip() else open(os.path.expanduser('~/.config/rclone/rclone.conf'), 'w').write(cfg + '\n')"
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Sync to Google Drive
+        env:
+          repo_full_name: ${{ github.repository }}
+        run: |
+          repo_name="${repo_full_name##*/}"
+          rclone sync sync_payload/ "gdrive:GitHub_Backups/${repo_name}/" \
+            --fast-list \
+            --drive-chunk-size 32M \
+            --retries 3 \
+            --retries-sleep 5s \
+            -v
