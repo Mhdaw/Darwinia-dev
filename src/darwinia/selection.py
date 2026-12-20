@@ -4,6 +4,7 @@ import json
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from decimal import Decimal
 from math import inf, isfinite, log, sqrt
 from random import Random
 
@@ -89,6 +90,34 @@ def adjust_weight(
             weight -= 0.15
     weight = max(config.min_directed_weight, min(config.max_directed_weight, round(weight, 12)))
     return weight, stagnation_count
+
+
+def _meets_threshold(value: float, anchor: float | None, config: ProjectConfig) -> bool:
+    """Compare reported decimal scores inclusively, including at a zero crossing."""
+    if anchor is None:
+        return True
+    base = Decimal(str(anchor))
+    gain = Decimal(str(value)) - base
+    if config.primary.direction == "minimize":
+        gain = -gain
+    return gain > 0 and gain * 100 >= abs(base) * Decimal(str(config.min_improvement_pct))
+
+
+def stagnation_status(config, anchor, count):
+    return {
+        "stagnation_anchor": anchor, "stagnation_count": count,
+        "stagnation_window": config.stagnation_window,
+        "min_improvement_pct": config.min_improvement_pct,
+        "stagnation_triggered": count >= config.stagnation_window,
+    }
+
+
+def initial_anchor(candidates, config):
+    """Seed or upgrade an island from its best previously completed full result."""
+    primary = config.primary
+    best = min if primary.direction == "minimize" else max
+    return best((c.metrics[primary.name] for c in candidates
+                 if c.valid and c.stage_reached == "full"), default=None)
 
 
 def _explore(grid, config, counts, rng, k):
@@ -204,6 +233,8 @@ class Evolution:
                    (island, generation, len(agents)))
         db.executemany("INSERT INTO dispatches(island,generation,agent_id) VALUES(?,?,?)",
                        [(island, generation, agent) for agent in agents])
+        for agent in agents:
+            self.archive.bind_worktree(db, island, agent)
         return generation
 
     def assign(self, db, island, agent_id, candidate_id):
@@ -216,7 +247,7 @@ class Evolution:
                    (candidate_id, island, generation, agent_id))
         return generation
 
-    def withdraw(self, db, island, generation, agent_id):
+    def withdraw(self, db, island, generation, agent_id, status="withdrawn"):
         """Release one unused reservation in the caller's task_withdrawn transaction."""
         if type(generation) is not int or generation < 1:
             raise ValueError("Withdrawal requires a positive integer generation")
@@ -227,10 +258,23 @@ class Evolution:
         )
         if changed.rowcount != 1:
             raise ValueError("No unsubmitted slot for this island, generation and agent")
+        db.execute(
+            """UPDATE worktrees SET status=? WHERE status='active' AND task_id=(
+               SELECT task_id FROM dispatches WHERE island=? AND generation=? AND agent_id=?)""",
+            (status, island, generation, agent_id),
+        )
         self._close_ready(db, island)
 
     def finish(self, db, candidate):
         """Called inside the broker's terminal transaction, including cache hits."""
+        if candidate.generation == 0 and candidate.valid and candidate.stage_reached == "full":
+            # Warm starts establish a baseline without consuming a generation.
+            score = candidate.metrics[self.config.primary.name]
+            better = "min" if self.config.primary.direction == "minimize" else "max"
+            db.execute(
+                f"UPDATE islands SET stagnation_anchor={better}(COALESCE(stagnation_anchor,?),?) "
+                "WHERE island=? AND generation=0", (score, score, candidate.island),
+            )
         self._close_ready(db, candidate.island)
 
     def _close_ready(self, db, island):
@@ -256,14 +300,28 @@ class Evolution:
                         if c.generation < generation and c.valid and c.stage_reached == "full"}
             front = compute_pareto_front(rows, self.config.objectives)
             gains = [c for c in front if _scores(c, self.config.objectives) not in previous]
-            old, stalls = db.execute("SELECT directed_weight,stagnation_count FROM islands WHERE island=?",
-                                     (island,)).fetchone()
-            weight, count = adjust_weight(old, stalls, bool(gains), self.config)
-            db.execute("UPDATE islands SET directed_weight=?,stagnation_count=? WHERE island=?",
-                       (weight, count, island))
+            old, stalls, anchor = db.execute(
+                "SELECT directed_weight,stagnation_count,stagnation_anchor FROM islands WHERE island=?",
+                (island,),
+            ).fetchone()
+            if anchor is None:
+                anchor = initial_anchor((c for c in rows if c.generation < generation), self.config)
+            # The front is primary-first. Only a completed generation can
+            # advance the anchor. All Pareto gains still get their own events.
+            improved = False
+            if gains:
+                best = front[0].metrics[self.config.primary.name]
+                improved = (self.config.min_improvement_pct == 0
+                            or _meets_threshold(best, anchor, self.config))
+                if improved:
+                    anchor = best
+            weight, count = adjust_weight(old, stalls, improved, self.config)
+            db.execute("UPDATE islands SET directed_weight=?,stagnation_count=?,stagnation_anchor=? "
+                       "WHERE island=?", (weight, count, anchor, island))
             for winner in gains:
                 self.archive.emit(db, "pareto_improved", candidate=winner, payload={"generation": generation})
-            info = {"generation": generation, "directed_weight": weight, "stagnation_count": count}
+            info = {"generation": generation, "directed_weight": weight,
+                    **stagnation_status(self.config, anchor, count)}
             if weight != old:
                 self.archive.emit(db, "weight_adjusted", island=island, payload={**info, "previous": old})
             self.archive.emit(db, "generation_finished", island=island, payload=info)

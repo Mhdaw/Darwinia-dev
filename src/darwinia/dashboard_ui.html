@@ -205,11 +205,12 @@ function render(){
   $('scatter-note').textContent='Filled points are on the frontier. Select a point to inspect it.';
   $('progress-note').textContent='Best full result so far for each island.';
   $('tracks').innerHTML=islands.map(i=>{
-    const fg=color(i.island),tasks=overview.worktrees.filter(t=>t.island===i.island),stalled=i.stagnation_count>=i.stagnation_window;
+    const fg=color(i.island),tasks=overview.worktrees.filter(t=>t.island===i.island),stalled=i.stagnation_triggered;
     return '<section class="panel pad"><div class="row space"><h3>'+dot(fg)+esc(i.island)+'</h3><span class="tag">Gen '+i.generation+'</span></div>'+
       '<div class="bar"><i style="background:'+fg+';flex:'+i.directed_weight+'"></i><i style="background:#40536a;flex:'+i.math_weight+'"></i></div>'+
       '<div class="row space small"><span>Directed '+pct(i.directed_weight)+'</span><span class="muted">Mathematical '+pct(i.math_weight)+'</span></div>'+
-      '<div class="row generation space small"><span class="'+(stalled?'bad':'muted')+'">Stagnation '+i.stagnation_count+' / '+i.stagnation_window+'</span><span>'+i.pareto_count+' Pareto · '+i.niches+' niches</span></div>'+
+      '<div class="row generation space small"><span class="'+(stalled?'bad':'muted')+'">Stagnation '+i.stagnation_count+' / '+i.stagnation_window+(stalled?' · Pivot required':' · Monitoring')+'</span><span>'+i.pareto_count+' Pareto · '+i.niches+' niches</span></div>'+
+      '<div class="row space small muted"><span>'+title(primary.name)+' anchor <code>'+esc(i.stagnation_anchor??'—')+'</code></span><span>Minimum improvement '+esc(i.min_improvement_pct)+'%</span></div>'+
       tasks.map(t=>'<div class="small muted">'+esc(t.branch)+' · '+esc(t.agent_id||t.status)+'</div>').join('')+'</section>';
   }).join('');
   options('roles',agents.map(a=>a.role),'roles');

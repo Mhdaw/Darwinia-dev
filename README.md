@@ -61,7 +61,7 @@ darwinia mycelium bridge island-legacy island-genesis --json
 darwinia worktree prune sweep
 ```
 
-Use a new task ID for each checkout. Pruning requires a submitted, managed worktree. By default, even an ignored Python cache blocks removal. After checking that all remaining changes are disposable, use `darwinia worktree prune sweep --force` to discard them. This preserves the archived candidate. The branch stays unless you also request `--delete-branch`, which requires the branch to be merged.
+Use a new task ID for each checkout. By default, pruning requires a clean submitted worktree. Even an ignored Python cache blocks removal. After checking for unsaved work, use `darwinia worktree prune <task_id> --force` to discard a managed checkout, including an unsubmitted research task. Pruning preserves archived candidates and keeps the branch unless you also request `--delete-branch`, which requires a merged branch. Pruning alone does not release a reservation.
 
 A sampled path points at immutable archived code. Copy the file to the next task's checkout before editing. Repeat `--parent UUID` for crossover. Pass `--no-wait` to queue a submission and drain pending jobs with `darwinia broker run`. `darwinia broker status` reports queued, running, cached, completed and failed counts.
 
@@ -104,14 +104,27 @@ darwinia log --type task_dispatched --role orchestrator --agent main \
   --island island-genesis --payload '{"agents":["geometry","repair"]}' --json
 ```
 
-Submissions consume matching slots in order. Progress is counted once per completed batch. Each unbatched submission is a separate generation. Seeds are generation zero. Smoke-only and proxy-only batches do not adjust weights. If an assigned agent never submits, use its ID and the generation returned in the dispatch payload to withdraw its unused slot.
+Use the reserved logical ID as `--agent` on both `worktree create` and `submit`. If you omit the checkout's agent, its task ID is used for matching. Reservations and checkouts pair in order within an island. Progress is counted once per completed batch. Each unbatched submission is a separate generation. Seeds are generation zero. Smoke-only and proxy-only batches do not adjust weights. If an assigned agent never submits, use its ID and the generation returned in the dispatch payload to withdraw its unused slot.
 
 ```bash
 darwinia log --type task_withdrawn --role orchestrator --agent repair \
   --island island-genesis --payload '{"generation":1}' --json
 ```
 
-The example generation number is illustrative. Check `pending_dispatches` in status for the actual number. Successful full evaluations compete on all configured objectives. Equal score vectors do not count as a new gain. Each island starts at 70% directed effort, gains ten percentage points on improvement and loses fifteen per stagnant generation once the window is reached, subject to the configured limits. Explore sampling remembers niche visits, so replay requires both the same seed and the same prior state.
+Check `pending_dispatches` in status for the actual generation number. Once all disposable files have been reviewed, `darwinia worktree prune-stale --force` removes withdrawn, failed and cancelled checkouts and archived submissions with no queued or running jobs. It returns JSON with `scanned`, `pruned`, `skipped`, `failed` and per-task `errors`. A failure leaves the other tasks eligible for cleanup and causes a nonzero exit.
+
+### Stagnation and structural changes
+
+For real runs, set these values in `darwinia.yaml` before `darwinia init`.
+
+```yaml
+min_improvement_pct: 0.5
+stagnation_window: 5
+```
+
+Each island starts with its best valid full seed or first full winner as its `stagnation_anchor`. With a positive threshold, the best primary score must improve by at least that percentage of the anchor's absolute value, in the configured direction. From zero, any strictly better score qualifies. At an anchor of 100, a maximizer resets at 100.5 and a minimizer at 99.5. Smaller gains accumulate against the same anchor and still compete for Pareto and niche placement. The default `0.0` retains resets on any new Pareto gain. Equal score vectors never count.
+
+Each completed full batch without a qualifying gain increments `stagnation_count` once. When `stagnation_triggered` becomes true in `darwinia status --compact --json` or the dashboard, change the architecture or representation before the next batch. Each island starts at 70% directed effort, gains ten percentage points on a reset and loses fifteen per stagnant generation once the window is reached, subject to the configured limits. Explore sampling remembers niche visits, so replay requires both the same seed and the same prior state.
 
 ### Team exchange
 

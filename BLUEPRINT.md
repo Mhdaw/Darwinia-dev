@@ -58,7 +58,7 @@ Darwinia-dev/
     └── test_e2e_toy_tsp.py
 ```
 
-### Runtime Project Layout (`.darwinia/` inside any target competition repo)
+### Runtime Project Layout (`.darwinia/` inside the project repository)
 
 ```text
 <target_project>/
@@ -117,13 +117,14 @@ All models use Pydantic v2 (`ConfigDict(extra="forbid")`).
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `project_name` | `str` | required | Competition or research task name |
+| `project_name` | `str` | required | Project name |
 | `eval_script` | `str` | `"eval.py"` | Path to immutable cascade evaluator |
 | `eval_sha256` | `str` | auto-locked | SHA-256 of `eval.py` locked at `init` |
 | `objectives` | `list[ObjectiveSpec]` | required | Multi-objective Pareto dimensions |
 | `descriptors` | `list[DescriptorSpec]` | `[]` | MAP-Elites behavioral niche axes |
 | `stage_timeouts_s` | `dict[str, int]` | `{"smoke": 10, "proxy": 60, "full": 600}` | Per-stage hard timeouts |
-| `stagnation_window` | `int` | `5` | Generations without Pareto gain before shifting weight |
+| `stagnation_window` | `int` | `5` | Full generations without a qualifying gain before shifting weight |
+| `min_improvement_pct` | `float` | `0.0` | Minimum cumulative primary gain in percent. Use `0.5` for real runs. Zero preserves Pareto-based resets. |
 | `min_directed_weight` | `float` | `0.25` | Floor for Agent-Orchestrated track weight |
 | `max_directed_weight` | `float` | `0.80` | Ceiling for Agent-Orchestrated track weight |
 | `max_broker_workers` | `int` | `1` | Default `1` for uncontended timing |
@@ -189,8 +190,8 @@ It must print a single JSON object to stdout matching `EvalResult`:
 
 * `candidates`: All fields of `Candidate` (JSON columns for `metrics`, `descriptors`, `diagnostics`, `parent_ids`; indexed on `island`, `code_sha256`, `valid`, `generation`, `agent_id`).
 * `jobs`: Verification Broker queue (`job_id`, `candidate_id`, `target_stage`, `priority`, `status` in `queued|running|done|failed|cached`, `enqueued_at`, `started_at`, `finished_at`, `error`).
-* `islands`: Per-island metadata (`island`, `quarantined` bool, `generation`, `stagnation_count`, `directed_weight`, `created_at`).
-* `worktrees`: Active/archived isolated worktrees (`task_id`, `island`, `branch`, `path`, `agent_id`, `status` in `active|submitted|pruned`, `created_at`).
+* `islands` stores per-island metadata (`island`, `quarantined` bool, `generation`, `stagnation_count`, nullable `stagnation_anchor`, `directed_weight`, `created_at`).
+* `worktrees` tracks isolated checkouts (`task_id`, `island`, `branch`, `path`, `agent_id`, `status` in `active|submitted|withdrawn|failed|cancelled|archived|pruned`, `created_at`). Each reservation in `dispatches` may reference one checkout by `task_id`.
 * `events`: Full structured `TelemetryEvent` log (also mirrored append-only to `.darwinia/telemetry.jsonl`).
 * `verified_facts`: Provenance-linked facts (`fact_id`, `statement`, `evidence_candidate_id`, `source_island`, `created_at`).
 
@@ -200,7 +201,7 @@ It must print a single JSON object to stdout matching `EvalResult`:
 2. **MAP-Elites Grid**: Discretizes `descriptors` into niche cells and retains the best valid candidate per cell.
 3. **Adaptive Dual-Track Weighting**:
    * `directed_weight` starts at `0.70`.
-   * On Pareto improvement: `stagnation_count = 0`, `directed_weight = min(max_directed_weight, directed_weight + 0.10)`.
+   * A qualifying gain resets `stagnation_count`, updates `stagnation_anchor` to the best primary score and raises `directed_weight` by 0.10 up to its cap. With a positive threshold, the directional primary gain must be positive and at least `abs(stagnation_anchor) * min_improvement_pct / 100`. The archive records all Pareto improvements independently.
    * On stagnation (`stagnation_count >= stagnation_window`): `directed_weight = max(min_directed_weight, directed_weight - 0.15)`.
    * Every weight adjustment emits a `weight_adjusted` telemetry event.
 4. **Sampling Modes (`sample(island, mode, k, seed=None)`)**: `exploit`, `explore` (UCB1 over under-sampled MAP-Elites niches), and `crossover` (maximal descriptor distance across islands or niches).
@@ -211,7 +212,8 @@ Prevents parallel subagent file/index collisions while sharing one central archi
 
 * `create(island, task_id, base_ref="HEAD", agent_id=None)`: Creates branch `darwinia/<island>/<task_id>` and worktree `.darwinia/worktrees/<task_id>` via `git worktree add`. Records entry in `worktrees` table + emits `worktree_created`.
 * `list(active_only=True)`: Lists active worktrees, owners, and branches.
-* `prune(task_id, delete_branch=False)`: Safely removes worktree directory (`git worktree remove`) after candidate submission without ever deleting archived blobs in `.darwinia/blobs/`.
+* `prune(task_id, delete_branch=False, force=False)` removes a clean submitted checkout through Git. Force permits dirty and unsubmitted managed worktrees. Both paths preserve archived blobs and validate checkout ownership.
+* `prune_stale(force=True)` removes terminal checkouts and returns counts and any per-task errors.
 * **Root Resolution**: Any `darwinia` CLI/SDK command invoked *inside* a worktree automatically resolves back to the primary repository's `.darwinia/archive.db` and `.darwinia/broker.lock` (via `git rev-parse --git-common-dir`).
 
 ## 7. Queued Verification Broker (`src/darwinia/broker.py`)
@@ -249,7 +251,7 @@ Implemented as the **final phase** (zero extra dependencies — Python stdlib `h
 
 ### Python SDK (`import darwinia`)
 
-`Workspace` exposes: `init`, `open`, `status`, `sample`, `submit`, `autopsy`, `log_event`, `worktree` (`create`, `list`, `prune`), `broker` (`status`, `run_worker`), `mycelium` (`export`, `merge`, `bridge`), `archaeology` (`seed_legacy`), and `dashboard` (`serve`).
+`Workspace` exposes `init`, `open`, `status`, `sample`, `submit`, `autopsy`, `log_event`, `worktree` (`create`, `list`, `prune`, `prune_stale`), `broker` (`status`, `run_worker`), `mycelium` (`export`, `merge`, `bridge`), `archaeology` (`seed_legacy`), and `dashboard` (`serve`).
 
 ### CLI (`darwinia ...`, all supporting `--json`)
 
@@ -259,7 +261,7 @@ Implemented as the **final phase** (zero extra dependencies — Python stdlib `h
 | `darwinia status [--compact] [--island X] [--json]` | Dense frontier summary (Pareto, MAP-Elites, adaptive weights, stagnation) |
 | `darwinia sample --island X --mode exploit\|explore\|crossover [-k N] [--json]` | Sample parent candidate(s) + file paths |
 | `darwinia submit <file> --island X --role R --tier frontier\|mid --agent ID --hypothesis "..." [--parent ID ...] [--stage smoke\|proxy\|full] [--no-wait]` | Snapshot blob, enqueue in Broker, run cascade, update archive & telemetry |
-| `darwinia worktree create\|list\|prune` | Manage isolated Git worktrees per parallel subagent task |
+| `darwinia worktree create\|list\|prune\|prune-stale` | Manage isolated Git worktrees per parallel subagent task |
 | `darwinia broker status \| run` | Inspect queue depth or run worker loop |
 | `darwinia autopsy [--island X] [--limit 10] [--json]` | Summarize recent failures & bottlenecks |
 | `darwinia log --type T --role R --agent ID --payload '{...}'` | Log custom orchestrator/investigator telemetry events |

@@ -1,5 +1,6 @@
 """Git checkout lifecycle and discovery of the one primary Darwinia archive."""
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -9,8 +10,17 @@ from .models import now
 
 
 def _git(root: Path, *args: str, data: bytes = b"") -> str:
+    # Keep an explicit external Git directory for its own working tree only.
+    # Linked checkouts must discover their own HEAD and index through -C.
+    env = os.environ.copy()
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+        env.pop(key, None)
+    if (os.environ.get("GIT_DIR") and not (root / ".git").exists()
+            and Path(os.environ.get("GIT_WORK_TREE", ".")).resolve() == root):
+        env["GIT_DIR"] = str(Path(os.environ["GIT_DIR"]).resolve())
+        env["GIT_WORK_TREE"] = str(root)
     result = subprocess.run(
-        ["git", "-C", str(root), *args], input=data, capture_output=True
+        ["git", "-C", str(root), *args], input=data, capture_output=True, env=env
     )
     if result.returncode:
         raise RuntimeError(result.stderr.decode(errors="replace").strip() or "Git operation failed")
@@ -23,21 +33,24 @@ def resolve_root(path: Path) -> Path:
     if path.is_file():
         path = path.parent
     try:
-        common, checkout = _git(
-            path, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"
+        common, git_dir, checkout = _git(
+            path, "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir", "--show-toplevel"
         ).splitlines()
     except (RuntimeError, FileNotFoundError):
         # A Git repository is only required for worktree operations.
         primary = None
     else:
         tree = Path(checkout).resolve()
-        primary = Path(common).resolve().parent
+        primary = tree if git_dir == common else Path(common).resolve().parent
         if tree != primary:
             # Managed trees can belong to a nested workspace or have no YAML
             # in their checkout. The directory above .darwinia identifies it.
             if tree.parent.parts[-2:] == (".darwinia", "worktrees"):
                 owner = tree.parents[2]
-                if owner.is_relative_to(primary) and (owner / ".darwinia/archive.db").is_file():
+                if (owner / ".darwinia/archive.db").is_file() and (
+                    owner.is_relative_to(primary)
+                    or _git(owner, "rev-parse", "--path-format=absolute", "--git-common-dir") == common
+                ):
                     return owner
             # An independently created linked checkout mirrors project paths.
             path = primary / path.relative_to(tree)
@@ -125,6 +138,7 @@ class WorktreeManager:
                    VALUES(:task_id,:island,:branch,:path,:agent_id,:status,:created_at)""",
                 record,
             )
+            self.archive.bind_worktree(db, island, agent_id or task_id)
             self.archive.emit(
                 db, "worktree_created", island=island, agent_id=agent_id, payload=record
             )
@@ -139,30 +153,82 @@ class WorktreeManager:
             )]
 
     def prune(self, task_id: str, delete_branch: bool = False, force: bool = False) -> dict:
-        """Remove a submitted checkout. Force discards uncommitted changes and ignored files."""
+        """Force also removes unsubmitted checkouts, including ignored files."""
+        record = self._prune(task_id, delete_branch, force, stale_only=False)
+        _git(self.archive.root, "worktree", "prune")
+        return record
+
+    def prune_stale(self, force: bool = False) -> dict:
+        """Sweep terminal tasks independently, leaving active reservations alone."""
+        if not force:
+            raise ValueError("prune-stale requires --force to discard terminal checkouts")
+        trees = self.list()
+        pruned = 0
+        errors = {}
+        for tree in trees:
+            task = tree["task_id"]
+            try:
+                if self._prune(task, delete_branch=False, force=True, stale_only=True):
+                    pruned += 1
+            except (OSError, RuntimeError, ValueError) as error:
+                errors[task] = str(error)
+        if pruned:
+            _git(self.archive.root, "worktree", "prune")
+        return {"scanned": len(trees), "pruned": pruned, "failed": len(errors),
+                "skipped": len(trees) - pruned - len(errors), "errors": errors}
+
+    @staticmethod
+    def _terminal(db, row):
+        if row["status"] in {"withdrawn", "failed", "cancelled", "archived"}:
+            return True
+        # A submission is archived immediately, but its broker job may still
+        # be in progress. A checkout can have more than one submission.
+        return row["status"] == "submitted" and not db.execute(
+            """SELECT 1 FROM candidates c JOIN jobs j ON j.candidate_id=c.id
+               WHERE c.worktree_branch=? AND j.status IN ('queued','running') LIMIT 1""",
+            (row["branch"],),
+        ).fetchone()
+
+    def _remove(self, target, branch, force):
+        root = self.archive.root
+        # Check the primary repository's registry even when the checkout has
+        # lost its .git pointer. Never recursively delete an unregistered path.
+        trees = _git(root, "worktree", "list", "--porcelain", "-z").split("\0\0")
+        entry = next((t.split("\0") for t in trees if t.startswith(f"worktree {target}\0")), None)
+        if entry is None and force and not target.exists():
+            return  # Git cleanup succeeded before a previous SQLite commit.
+        if not entry or f"branch refs/heads/{branch}" not in entry:
+            raise ValueError("Worktree no longer matches its managed path or branch")
+        pointer = target / ".git"
+        if pointer.is_symlink():
+            raise ValueError("Managed worktree Git pointer cannot be a symbolic link")
+        if force and target.is_dir() and not pointer.exists():
+            _git(root, "worktree", "repair")
+        if not force:
+            if not pointer.is_file() or resolve_root(target) != root:
+                raise ValueError("Worktree no longer matches its managed path")
+            if _git(target, "status", "--porcelain", "-z", "--ignored", "--untracked-files=all"):
+                raise ValueError("Refusing to prune a dirty worktree, including ignored files")
+        flags = ["--force"] if force else []
+        _git(root, "worktree", "remove", *flags, str(target))
+
+    def _prune(self, task_id, delete_branch, force, *, stale_only):
         target = self._path(task_id)
         root = self.archive.root
         with self.archive.transaction() as db:
             row = db.execute("SELECT * FROM worktrees WHERE task_id=?", (task_id,)).fetchone()
-            if row is None or row["status"] != "submitted":
-                raise ValueError("Only a submitted, managed worktree can be pruned")
+            if stale_only and (row is None or not self._terminal(db, row)):
+                return None
+            if row is None or row["status"] == "pruned" or row["path"] != str(target):
+                raise ValueError("No matching managed worktree to prune")
+            if not force and row["status"] != "submitted":
+                raise ValueError("Only a submitted worktree can be pruned without --force")
             record = dict(row)
             branch = record["branch"]
-            if (
-                record["path"] != str(target)
-                or not (target / ".git").is_file()
-                or _git(target, "rev-parse", "--show-toplevel") != str(target)
-                or _git(target, "symbolic-ref", "HEAD") != f"refs/heads/{branch}"
-                or resolve_root(target) != root
-            ):
-                raise ValueError("Worktree no longer matches its managed path or branch")
-            if not force and _git(target, "status", "--porcelain", "-z", "--ignored", "--untracked-files=all"):
-                raise ValueError("Refusing to prune a dirty worktree, including ignored files")
             if delete_branch:
                 # A branch with unique commits may be the user's only copy.
                 _git(root, "merge-base", "--is-ancestor", branch, "HEAD")
-            flags = ["--force"] if force else []
-            _git(root, "worktree", "remove", *flags, str(target))
+            self._remove(target, branch, force)
             db.execute("UPDATE worktrees SET status='pruned' WHERE task_id=?", (task_id,))
             record["status"] = "pruned"
             self.archive.emit(

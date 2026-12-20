@@ -57,12 +57,14 @@ Do **not** scan the whole filesystem or read old candidate files unless needed f
 
 ### Step 2: Check Adaptive Dual-Track Allocation
 
-Read `directed_weight` and `stagnation_count` from `darwinia status`:
+Read each island's `directed_weight`, `stagnation_anchor`, `stagnation_count`, `stagnation_window`, `min_improvement_pct` and `stagnation_triggered` from `darwinia status --compact --json`.
+
+For real runs, use `min_improvement_pct: 0.5` in `darwinia.yaml` **before initialization**. A positive threshold measures cumulative primary-objective improvement since the last reset. Smaller gains still enter the archive and can become elites. The default `0.0` preserves the previous reset on any new Pareto gain. Never edit a locked configuration.
 
 * Allocate your batch of evolutionary subagents (typically 3–5 parallel tasks per generation) proportionally between:
   * **Directed Track (`directed_weight`)**: You choose the hypotheses, roles, and target bottlenecks based on `memory.md` and `darwinia autopsy`.
   * **Mathematical Track (`1 - directed_weight`)**: Run `darwinia sample --island <X> --mode explore` and `--mode crossover` and obey the sampler's parent selection without overriding it with your own bias.
-* If `stagnation_count >= stagnation_window`, mandate at least **1 Paradigm Breaker** (on `island-genesis`) and **1 Forensic Investigator** (on the most promising recent failure).
+* **When `stagnation_triggered` is true, you must pivot the architecture or representation.** State the structural change in the next brief. Do not dispatch another local micro-tuning pass. Assign at least **1 Paradigm Breaker** on `island-genesis` and **1 Forensic Investigator** on the most promising recent failure.
 
 ### Step 3: Provision Worktrees (Maintenance / Ops)
 
@@ -74,7 +76,7 @@ The Main Orchestrator must reserve each parallel batch **before any agent starts
 darwinia log --type task_dispatched --island <island> --role orchestrator --agent main --payload '{"agents": ["agent_1", "agent_2"]}'
 ```
 
-Record the returned `payload.generation`. Use the same island and agent IDs in the submission commands. Each batch counts as one generation, so parallel submissions cannot advance the stagnation window independently. Leave non-submitting roles out of the list.
+Record the returned `payload.generation`. Use the same island and `--agent` ID for the reservation, `darwinia worktree create` and submission so a withdrawal identifies the correct checkout. Each batch counts as one generation, so parallel submissions cannot advance the stagnation window independently. Leave non-submitting roles out of the list.
 
 ### Step 4: Dispatch Typed Subagents in Parallel
 
@@ -98,7 +100,8 @@ A submitted job that fails verification already counts as finished. Never withdr
 * Read *only* the returned Dense Scaffolding Cards and `darwinia status --compact --json`.
 * If a new global best appears, dispatch an **Adversarial Auditor** before treating it as a trusted anchor.
 * Check `darwinia mycelium bridge island-legacy island-genesis --json`; if a bridge pair surfaces, schedule a **Crossover Synthesizer** in the next generation.
-* Dispatch **Maintenance / Ops** (`mid`) to prune completed worktrees (`darwinia worktree prune`) after checking for unsaved work. Use `darwinia worktree prune <task_id> --force` only when all remaining changes and scratch files are disposable. Archived candidate snapshots survive pruning.
+* Have **Maintenance / Ops** review `darwinia worktree list --json` and save any needed files before pruning. Use `darwinia worktree prune <task_id>` for a clean submitted checkout. For a research-only checkout with no submission, use `darwinia worktree prune <task_id> --force` once the task has stopped.
+* After releasing unused reservations, run `darwinia worktree prune-stale --force` to remove withdrawn research checkouts, failed or cancelled tasks and completed archived submissions in one pass. Check the JSON counts and errors. Both force commands discard uncommitted and ignored files. They preserve archived candidates and retain branches by default.
 
 ### Step 6: Synthesize & Clean Exit
 
@@ -108,7 +111,7 @@ A submitted job that fails verification already counts as finished. Never withdr
 
 ## 5. Warm-Start Archaeology Mode (Bootstrapping Existing Projects)
 
-When entering a competition or codebase that already has prior attempts, run this **one-time** protocol before starting Generation 1:
+For a project with prior attempts, run this **one-time** protocol before starting Generation 1.
 
 1. **Extract Domain Physics**: Dispatch a `Researcher` to scan prior notes/code and write `problem.md` + `verified_facts.md` containing *only* verified constraints, mathematical bounds, evaluator quirks, and hardware limits—stripped of specific heuristic implementations.
 2. **Select Diverse Gen-0 Elites**: Pick **3–5 structurally distinct** prior baselines (never 20 minor tweaks of one branch) and ingest each through the immutable evaluator: `darwinia archaeology seed <file> --island island-legacy --hypothesis "<core mechanism>"`

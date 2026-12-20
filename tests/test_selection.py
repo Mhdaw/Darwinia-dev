@@ -5,6 +5,7 @@ import pytest
 
 from darwinia.models import Candidate, ProjectConfig
 from darwinia.selection import (
+    _meets_threshold,
     adjust_weight,
     build_grid,
     cell_key,
@@ -123,6 +124,24 @@ def test_directed_weight_recovery_and_bounds(config):
     assert adjust_weight(0.75, 0, True, config) == (0.80, 0)
 
 
+@pytest.mark.parametrize("anchor,value,expected", [
+    (1, 1.005, True), (1, 1.004999, False), (-10, -9.95, True),
+    (-10, -9.98, False), (-10, -10.1, False), (0, 0, False),
+    (0, -.01, False), (0, .01, True), (None, -10, True),
+])
+def test_threshold_inclusive_and_directional(config, anchor, value, expected):
+    config.min_improvement_pct = .5
+    assert _meets_threshold(value, anchor, config) is expected
+    config.primary.direction = "minimize"
+    assert _meets_threshold(-value, None if anchor is None else -anchor, config) is expected
+
+
+@pytest.mark.parametrize("threshold", [-1, float("inf"), float("nan")])
+def test_threshold_must_be_finite_and_nonnegative(config, threshold):
+    with pytest.raises(ValueError, match="min_improvement_pct"):
+        ProjectConfig(**{**config.model_dump(), "min_improvement_pct": threshold})
+
+
 def test_sampling_rejects_bad_requests(config):
     with pytest.raises(ValueError, match="mode"):
         sample([], config, GENESIS, "random", 1, seed=3)
@@ -156,6 +175,25 @@ def test_persistent_session_and_batch_order(config, tmp_path):
     first = evolution.draw(GENESIS, "explore", 1, seed=18)
     second = Evolution(Archive(tmp_path), config).draw(GENESIS, "explore", 1, seed=18)
     assert first != second
+
+
+@pytest.mark.parametrize("threshold,count", [(0.0, 0), (0.5, 1)])
+def test_secondary_pareto_gain_is_archived_independently(config, tmp_path, threshold, count):
+    from darwinia.archive import Archive
+    from darwinia.selection import Evolution
+
+    config.min_improvement_pct = threshold
+    archive = Archive(tmp_path)
+    evolution = Evolution(archive, config)
+    with archive.transaction() as db:
+        for c in (candidate(1, 80, 2), candidate(2, 80, 1)):
+            evolution.assign(db, GENESIS, c.agent_id, c.id)
+            archive.add_candidate(db, c)
+            db.execute("INSERT INTO jobs(job_id,candidate_id,target_stage,status) VALUES(?,?,'full','done')",
+                       (c.id, c.id))
+            evolution.finish(db, c)
+        assert tuple(db.execute("SELECT stagnation_anchor,stagnation_count FROM islands").fetchone()) == (80, count)
+    assert len(archive.events(event_type="pareto_improved")) == 2
 
 
 def test_withdrawal_unblocks_later_generations_in_order(config, tmp_path):

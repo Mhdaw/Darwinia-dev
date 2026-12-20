@@ -20,7 +20,7 @@ def project(tmp_path, monkeypatch):
     Path("eval.py").write_text("""
 import sys, json
 from pathlib import Path
-score = int(Path(sys.argv[2]).read_text())
+score = float(Path(sys.argv[2]).read_text())
 print(json.dumps(dict(stage=sys.argv[4], valid=score>=0, metrics={"cost": score},
     descriptors={"method":str(score)}, diagnostics={},
     failure_reason="negative" if score < 0 else None)))
@@ -113,6 +113,85 @@ def test_logged_withdrawal_unblocks_later_generations(project):
     assert ws.status()["islands"][island]["pending_dispatches"] == []
     assert ws.status()["islands"][island]["stagnation_count"] == 1
     assert len(ws.archive.events(event_type="task_withdrawn")) == 1
+
+
+@pytest.mark.parametrize("direction,sign", [("maximize", 1), ("minimize", -1)])
+def test_stagnation_tracks_cumulative_primary_gain(project, direction, sign):
+    config = project / "darwinia.yaml"
+    config.write_text(config.read_text().replace("minimize", direction)
+                      + "min_improvement_pct: 0.5\nstagnation_window: 5\n")
+    ws = Workspace.init(project)
+    island = "island-legacy"
+    path = project / "solver.py"
+    path.write_text("100")
+    ws.archaeology.seed_legacy(path)
+    assert ws.status()["islands"][island]["stagnation_anchor"] == 100
+    score = 100
+    for generation in range(1, 6):
+        score *= 1 + sign * .0005
+        path.write_text(str(score))
+        result = ws.submit(path, island=island)
+        status = command("status", "--compact")["islands"][island]
+        assert status["stagnation_anchor"] == 100
+        assert status["min_improvement_pct"] == .5
+        assert status["stagnation_count"] == generation
+        assert status["stagnation_triggered"] is (generation == 5)
+        assert status["pareto"][0]["id"] == result["id"]
+    assert status["valid_full"] == 6 and status["directed_weight"] == .55
+    assert len(ws.archive.events(event_type="pareto_improved")) == 5
+    overview = Workspace.open(project, readonly=True).dashboard.query("/api/overview", {})
+    assert overview["islands"][island]["stagnation_triggered"]
+    assert overview["islands"]["island-genesis"]["stagnation_anchor"] is None
+
+    # +0.6% from the anchor is less than +0.5% from the last micro-gain.
+    score = 100 + sign * .6
+    path.write_text(str(score))
+    Workspace.open(project).submit(path, island=island)
+    status = command("status", "--compact")["islands"][island]
+    assert status["stagnation_anchor"] == score and status["stagnation_count"] == 0
+    assert not status["stagnation_triggered"] and status["directed_weight"] == .65
+    assert ws.archive.events(event_type="generation_finished")[-1]["payload"]["stagnation_anchor"] == score
+
+
+def test_stagnation_uses_closed_batches_and_best_primary(project):
+    with (project / "darwinia.yaml").open("a") as f:
+        f.write("min_improvement_pct: 0.5\n")
+    ws = Workspace.init(project)
+    island = "island-genesis"
+    ws.log_event("task_dispatched", "ops", "lead", {"agents": ["a", "b"]}, island)
+    ws.submit("solver.py", island=island, agent_id="a")
+    assert ws.status()["islands"][island]["stagnation_anchor"] is None
+    Path("solver.py").write_text("2")
+    ws.submit("solver.py", island=island, agent_id="b")
+    assert ws.status()["islands"][island]["stagnation_anchor"] == 1
+    for stage in ("smoke", "proxy"):
+        Path("solver.py").write_text("0")
+        ws.submit("solver.py", island=island, stage=stage)
+    assert ws.status()["islands"][island]["stagnation_count"] == 0
+    Path("solver.py").write_text("-10")
+    ws.submit("solver.py", island=island)
+    status = ws.status()["islands"][island]
+    assert status["stagnation_count"] == 1 and status["stagnation_anchor"] == 1
+
+
+def test_existing_workspace_upgrade_and_default_threshold(project):
+    ws = Workspace.init(project)
+    ws.submit("solver.py")
+    ws.submit("solver.py")
+    with ws.archive.transaction() as db:
+        db.execute("ALTER TABLE islands DROP COLUMN stagnation_anchor")
+    lock = project / ".darwinia/config.lock.json"
+    old = json.loads(lock.read_text())
+    old.pop("min_improvement_pct")
+    lock.write_text(json.dumps(old))
+    for readonly in (True, False):
+        state = Workspace.open(project, readonly=readonly).status()["islands"]["island-genesis"]
+        assert state["stagnation_anchor"] == 1 and state["stagnation_count"] == 1
+        assert state["min_improvement_pct"] == 0.0
+    Path("solver.py").write_text("0.999999")
+    ws.submit("solver.py")
+    state = ws.status()["islands"]["island-genesis"]
+    assert state["stagnation_anchor"] == .999999 and state["stagnation_count"] == 0
 
 
 def test_foreign_facts_reach_new_genesis_only_as_evidence(tmp_path):

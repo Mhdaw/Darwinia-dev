@@ -1,10 +1,13 @@
 """Git integration using only disposable local repositories."""
 
+import json
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from conftest import cli, make_project
+from darwinia import Workspace
 from darwinia.archive import Archive
 from darwinia.worktree import WorktreeManager, resolve_root
 
@@ -158,7 +161,7 @@ def test_force_cannot_bypass_worktree_ownership(tmp_path):
     record = manager.create("island-a", "owned")
     tree = Path(record["path"])
     with pytest.raises(ValueError, match="submitted"):
-        manager.prune("owned", force=True)
+        manager.prune("owned")
     with pytest.raises(ValueError, match="managed"):
         manager.prune("not-managed", force=True)
     submitted(manager, "owned")
@@ -167,3 +170,119 @@ def test_force_cannot_bypass_worktree_ownership(tmp_path):
         manager.prune("owned", force=True)
     assert tree.is_dir()
     assert manager.list()[0]["status"] == "submitted"
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_withdrawn_checkout_cli(tmp_path, monkeypatch, bulk):
+    root = make_project(tmp_path / "workspace")
+    ws = Workspace.init(root)
+    island = "island-genesis"
+    event = cli(root, "log", "--type", "task_dispatched", "--role", "orchestrator",
+                "--agent", "lead", "--island", island, "--payload", '{"agents":["a"]}')
+    record = cli(root, "worktree", "create", "--task-id", "research",
+                 "--island", island, "--agent", "a")
+    tree = Path(record["path"])
+    (tree / "notes").write_text("disposable")
+    cli(root, "log", "--type", "task_withdrawn", "--role", "orchestrator",
+        "--agent", "a", "--island", island,
+        "--payload", json.dumps({"generation": event["payload"]["generation"]}))
+    assert ws.worktree.list()[0]["status"] == "withdrawn"
+    assert not ws.archive.candidates()
+    with monkeypatch.context() as environment:
+        environment.setenv("GIT_DIR", str(root / ".git"))
+        environment.setenv("GIT_WORK_TREE", str(root))
+        if bulk:
+            result = cli(root, "worktree", "prune-stale", "--force")
+            assert result == {"scanned": 1, "pruned": 1, "skipped": 0, "failed": 0, "errors": {}}
+        else:
+            (tree / ".git").unlink()
+            assert cli(root, "worktree", "prune", "research", "--force")["status"] == "pruned"
+    assert cli(root, "worktree", "list") == []
+    assert cli(root, "worktree", "list", "--all")[0]["status"] == "pruned"
+    assert not tree.exists() and str(tree) not in git(root, "worktree", "list", "--porcelain")
+    assert git(root, "branch", "--list", record["branch"])
+    assert len(ws.archive.events(event_type="worktree_pruned")) == 1
+    assert ws.worktree.prune_stale(force=True)["scanned"] == 0
+
+
+def test_research_only_force_and_missing_directory(tmp_path):
+    manager = repository(tmp_path)
+    first = Path(manager.create("lab", "research")["path"])
+    (first / "draft.local").write_text("ignored notes")
+    assert manager.prune_stale(force=True)["skipped"] == 1
+    assert manager.prune("research", force=True)["status"] == "pruned"
+    assert not first.exists()
+    second = Path(manager.create("lab", "gone")["path"])
+    git(tmp_path, "worktree", "remove", str(second))
+    assert manager.prune("gone", force=True)["status"] == "pruned"
+    assert not manager.list()
+
+
+def test_external_git_dir_and_linked_checkout(tmp_path, monkeypatch):
+    root = make_project(tmp_path / "workspace")
+    metadata = tmp_path / "metadata"
+    git(root, "init", "--separate-git-dir", str(metadata))
+    ws = Workspace.init(root)
+    record = ws.worktree.create("lab", "detached-metadata")
+    tree = Path(record["path"])
+    assert Workspace.open(tree).root == root
+    (root / ".git").unlink()
+    monkeypatch.setenv("GIT_DIR", str(metadata))
+    monkeypatch.setenv("GIT_WORK_TREE", str(root))
+    assert Workspace.open(tree).root == root
+    assert cli(root, "worktree", "prune", record["task_id"], "--force")["status"] == "pruned"
+    assert not tree.exists() and not ws.worktree.list()
+    assert git(root, "branch", "--show-current") != record["branch"]
+
+
+def test_bulk_cleanup_only_terminal_tasks(tmp_path):
+    root = make_project(tmp_path / "project")
+    ws = Workspace.init(root)
+    island = "island-legacy"
+    for generation, state in enumerate(("withdrawn", "failed", "cancelled", "active"), 1):
+        ws.worktree.create(island, state, agent_id="reused")
+        ws.log_event("task_dispatched", "ops", "lead", {"agents": ["reused"]}, island)
+        if state != "active":
+            ws.log_event("task_" + state, "ops", "reused", {"generation": generation}, island)
+    archived = ws.worktree.create(island, "archived")
+    queued = ws.worktree.create(island, "queued")
+    for record in (archived, queued):
+        ws.submit(Path(record["path"]) / "seed_legacy.py", island=island,
+                  agent_id=record["task_id"], wait=record is archived)
+    with pytest.raises(ValueError, match="force"):
+        ws.worktree.prune_stale()
+    assert ws.worktree.prune_stale(force=True) == {
+        "scanned": 6, "pruned": 4, "skipped": 2, "failed": 0, "errors": {},
+    }
+    ws.broker.run_worker()
+    assert ws.worktree.prune_stale(force=True)["pruned"] == 1
+    assert [w["task_id"] for w in ws.worktree.list()] == ["active"]
+    assert ws.status()["islands"][island]["pending_dispatches"] == [
+        {"generation": 4, "agent_id": "reused"}]
+
+
+def test_prune_stale_continues_after_branch_mismatch(tmp_path):
+    manager = repository(tmp_path)
+    for task in ("changed", "safe"):
+        manager.create("lab", task)
+        submitted(manager, task)
+    changed = tmp_path / ".darwinia/worktrees/changed"
+    git(changed, "switch", "-c", "retain")
+    result = manager.prune_stale(force=True)
+    assert result["pruned"] == result["failed"] == 1
+    assert "branch" in result["errors"]["changed"]
+    assert changed.exists() and [t["task_id"] for t in manager.list()] == ["changed"]
+
+
+def test_old_withdrawal_does_not_prune_new_checkout(tmp_path):
+    ws = Workspace.init(make_project(tmp_path / "old"))
+    ws.log_event("task_dispatched", "ops", "lead", {"agents": ["a"]}, "lab")
+    ws.worktree.create("lab", "old", agent_id="a")
+    ws.log_event("task_withdrawn", "ops", "a", {"generation": 1}, "lab")
+    ws.worktree.create("lab", "new", agent_id="a")
+    with ws.archive.transaction() as db:
+        db.execute("ALTER TABLE dispatches DROP COLUMN task_id")
+        db.execute("UPDATE worktrees SET status='active'")
+    reopened = Workspace.open(ws.root)
+    assert reopened.worktree.prune_stale(force=True)["pruned"] == 1
+    assert [w["task_id"] for w in reopened.worktree.list()] == ["new"]

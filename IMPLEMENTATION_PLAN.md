@@ -24,14 +24,14 @@ Build the archive first. Selection and verification can then be tested independe
 
 - [x] In `selection.py`, implement mixed-direction Pareto dominance and categorical or binned MAP-Elites cells per island. Keep Genesis generations, niches, and elites independent of older Legacy results.
 - [x] Implement seeded `exploit`, UCB1 `explore`, and maximum-descriptor-distance `crossover`. Persist niche sampling history. Define deterministic tie breaks and handle empty islands.
-- [x] Start directed weight at 0.70. On Pareto gain, reset stagnation and add 0.10. Once stagnation reaches the configured window, subtract 0.15 per stagnant generation. Clamp to the configured limits and emit `weight_adjusted` only on a change.
+- [x] Start directed weight at 0.70. On a qualifying gain, reset stagnation and add 0.10. A positive `min_improvement_pct` measures cumulative primary improvement against the island's anchor. Once stagnation reaches the configured window, subtract 0.15 per stagnant generation. Clamp to the configured limits and emit `weight_adjusted` only on a change.
 
 **Exit test.** `tests/test_selection.py` covers ties, mixed directions, bin boundaries, Genesis protection, replay from identical state and seed, and stagnation through recovery. Reordering parallel completions must leave the same frontier and weight.
 
 ## 3. Isolate worktrees and serialize verification
 
 - [x] Implement `WorktreeManager.create/list/prune` in `worktree.py`. Use `darwinia/<island>/<task_id>` branches under `.darwinia/worktrees/<task_id>`. Resolve the candidate path in the submitting checkout and the shared archive, evaluator, and broker lock through `git rev-parse --git-common-dir`.
-- [x] Record owners and lifecycle events. Prune only submitted, Darwinia-managed worktrees through Git. Preserve branches by default and refuse dirty checkouts unless the operator passes `--force`. Keep the same path, branch and merge checks for forced pruning.
+- [x] Record owners and lifecycle events. Prune managed worktrees through Git. Preserve branches by default and require `--force` for dirty or unsubmitted checkouts. Keep path, branch and merge checks for forced pruning. Limit `prune-stale --force` to terminal tasks.
 - [x] In `broker.py`, enqueue jobs durably, prioritize smoke, proxy, then full requests, and keep FIFO order within each priority. Use the shared `FileLock` to claim work and serialize evaluator runs. Allow other clients to enqueue and inspect status while a run is active.
 - [x] Verify the locked evaluator before cache lookup and each subprocess. Raise `EvaluatorTamperedError` on mismatch. Keep the evaluator hash and per-stage results in the archive so cache coverage survives restarts. Recheck the code and evaluator hash pair under the lock so concurrent duplicates reuse results while retaining distinct submission records.
 - [x] Evaluate the snapshot through smoke → proxy → full up to the requested stage. Require one strict `EvalResult` on stdout. Stop on invalid output, failure, or timeout. Record diagnostics, job transitions, and one `stage_finished` event per attempted stage.

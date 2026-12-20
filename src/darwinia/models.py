@@ -57,6 +57,7 @@ class ProjectConfig(Record):
         default_factory=lambda: {"smoke": 10, "proxy": 60, "full": 600}
     )
     stagnation_window: int = Field(default=5, ge=1)
+    min_improvement_pct: float = Field(default=0.0, ge=0)
     min_directed_weight: float = Field(default=0.25, ge=0, le=1)
     max_directed_weight: float = Field(default=0.80, ge=0, le=1)
     max_broker_workers: int = Field(default=1, ge=1)

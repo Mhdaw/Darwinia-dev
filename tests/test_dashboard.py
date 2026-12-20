@@ -48,11 +48,17 @@ def test_dashboard_routes_and_filters(tsp_workspace, get):
     html = get("/").lower()
     assert "darwinia" in html and "<style" in html and "<script" in html
     assert "dark" in html
+    assert all(field in html for field in (
+        "stagnation_anchor", "stagnation_count", "stagnation_triggered", "min_improvement_pct"
+    ))
 
     overview = get("/api/overview")
     assert overview["project_name"] == ws.config.project_name
     assert overview["objectives"] == [o.model_dump() for o in ws.config.objectives]
     assert overview["islands"] == ws.status()["islands"]
+    legacy = overview["islands"]["island-legacy"]
+    assert legacy["stagnation_anchor"] == legacy["pareto"][0]["metrics"]["tour_length"]
+    assert legacy["min_improvement_pct"] == 0 and not legacy["stagnation_triggered"]
     assert overview["broker"]["queue_depth"] == 0
     assert overview["worktrees"] == []
 

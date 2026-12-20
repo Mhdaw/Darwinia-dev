@@ -7,7 +7,7 @@ from .broker import Broker
 from .config import load_config, lock_config, verify_evaluator
 from .models import Candidate, ProjectConfig, new_id
 from .mycelium import Mycelium
-from .selection import Evolution, build_grid, compute_pareto_front
+from .selection import Evolution, build_grid, compute_pareto_front, initial_anchor, stagnation_status
 from .worktree import WorktreeManager, resolve_root
 
 GENESIS = "island-genesis"
@@ -27,10 +27,17 @@ def summarize(archive, config, db, island=None, compact=False):
         candidates = archive.candidates(name, db)
         front = compute_pareto_front(candidates, config.objectives)
         grid = build_grid(candidates, config)
+        # A read-only dashboard can be the first opener of an older archive.
+        anchor = dict(row).get("stagnation_anchor")
+        if anchor is None and front:
+            pending = {r[0] for r in db.execute(
+                "SELECT generation FROM generations WHERE island=? AND closed=0", (name,)
+            )}
+            anchor = initial_anchor((c for c in candidates if c.generation not in pending), config)
         summary = {
             **dict(row), "quarantined": bool(row["quarantined"]),
             "math_weight": round(1 - row["directed_weight"], 12),
-            "stagnation_window": config.stagnation_window,
+            **stagnation_status(config, anchor, row["stagnation_count"]),
             "pending_dispatches": [dict(task) for task in db.execute(
                 "SELECT generation,agent_id FROM dispatches WHERE island=? AND withdrawn=0 "
                 "AND candidate_id IS NULL ORDER BY generation,agent_id", (name,)
@@ -179,7 +186,9 @@ class Workspace:
             self.archive.add_candidate(db, candidate)
             job_id = self.broker.enqueue(db, candidate, stage)
             if owner:
-                db.execute("UPDATE worktrees SET status='submitted' WHERE task_id=?", (owner["task_id"],))
+                if not db.execute("UPDATE worktrees SET status='submitted' "
+                                  "WHERE task_id=? AND status!='pruned'", (owner["task_id"],)).rowcount:
+                    raise ValueError("Worktree has already been pruned")
                 self.archive.emit(db, "worktree_submitted", candidate=candidate,
                                   payload={"task_id": owner["task_id"]})
         if wait:
@@ -216,6 +225,9 @@ class Workspace:
                 payload["generation"] = self.evolution.dispatch(db, island, payload["agents"])
             event = self.archive.emit(db, event_type, role=role, agent_id=agent_id,
                                       payload=payload, island=island, tier=tier)
-            if event_type == "task_withdrawn":
-                self.evolution.withdraw(db, island, payload.get("generation"), agent_id)
+            if event_type == "task_withdrawn" or (
+                event_type in {"task_failed", "task_cancelled"} and "generation" in payload
+            ):
+                self.evolution.withdraw(db, island, payload.get("generation"), agent_id,
+                                        status=event_type.removeprefix("task_"))
         return event.model_dump()

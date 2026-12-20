@@ -164,11 +164,23 @@ def list_worktrees(
 def prune_worktree(
     task_id: str,
     delete_branch: bool = False,
-    force: Annotated[bool, typer.Option("--force", help="Discard uncommitted changes and ignored files.")] = False,
+    force: Annotated[bool, typer.Option("--force", help="Allow unsubmitted work and discard local files.")] = False,
     as_json: JsonFlag = False,
 ):
-    """Remove a submitted worktree and retain its branch by default."""
+    """Remove a managed worktree and retain its branch by default."""
     _emit(Workspace.open().worktree.prune(task_id, delete_branch=delete_branch, force=force), as_json)
+
+
+@worktree.command("prune-stale")
+def prune_stale_worktrees(
+    force: Annotated[bool, typer.Option("--force", help="Discard all terminal checkouts.")] = False,
+    as_json: JsonFlag = False,
+):
+    """Remove withdrawn, failed, cancelled and archived worktrees."""
+    summary = Workspace.open().worktree.prune_stale(force=force)
+    _emit(summary, as_json)
+    if summary["failed"]:
+        raise typer.Exit(1)
 
 
 @broker.command("status")

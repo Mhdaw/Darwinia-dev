@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS stage_results (
 );
 CREATE TABLE IF NOT EXISTS islands (
   island TEXT PRIMARY KEY, quarantined INTEGER, generation INTEGER,
-  stagnation_count INTEGER, directed_weight REAL, created_at TEXT
+  stagnation_count INTEGER, directed_weight REAL, created_at TEXT, stagnation_anchor REAL
 );
 CREATE TABLE IF NOT EXISTS worktrees (
   task_id TEXT PRIMARY KEY, island TEXT, branch TEXT, path TEXT,
@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS generations (
 );
 CREATE TABLE IF NOT EXISTS dispatches (
   island TEXT, generation INTEGER, agent_id TEXT, candidate_id TEXT UNIQUE, withdrawn INTEGER DEFAULT 0,
-  PRIMARY KEY(island, generation, agent_id)
+  task_id TEXT, PRIMARY KEY(island, generation, agent_id)
 );
 """
 _JSON_FIELDS = ("parent_ids", "metrics", "descriptors", "diagnostics")
@@ -99,11 +99,60 @@ class Archive:
         for directory in ("blobs", "worktrees", "mycelium"):
             (self.state / directory).mkdir(exist_ok=True, parents=True)
         with FileLock(str(self.state / "init.lock")):
-            with closing(sqlite3.connect(self.db_path, timeout=30)) as db:
+            with closing(sqlite3.connect(self.db_path, timeout=30)) as db, db:
                 db.executescript(_SCHEMA)
-                if "withdrawn" not in {r[1] for r in db.execute("PRAGMA table_info(dispatches)")}:
+                db.execute("BEGIN IMMEDIATE")
+                if "stagnation_anchor" not in {r[1] for r in db.execute("PRAGMA table_info(islands)")}:
+                    db.execute("ALTER TABLE islands ADD COLUMN stagnation_anchor REAL")
+                dispatch_columns = {r[1] for r in db.execute("PRAGMA table_info(dispatches)")}
+                if "withdrawn" not in dispatch_columns:
                     db.execute("ALTER TABLE dispatches ADD COLUMN withdrawn INTEGER DEFAULT 0")
+                if "task_id" not in dispatch_columns:
+                    db.execute("ALTER TABLE dispatches ADD COLUMN task_id TEXT")
+                    self._recover_worktree_links(db)
             self.flush_events()
+
+    @staticmethod
+    def bind_worktree(db, island, agent_id):
+        """Pair a reservation with its checkout in either creation order."""
+        db.execute(
+            """UPDATE dispatches SET task_id=(
+                 SELECT task_id FROM worktrees w
+                 WHERE island=? AND COALESCE(agent_id,task_id)=? AND status='active'
+                   AND NOT EXISTS (SELECT 1 FROM dispatches d WHERE d.task_id=w.task_id)
+                 ORDER BY w.rowid LIMIT 1
+               ) WHERE rowid=(
+                 SELECT rowid FROM dispatches WHERE island=? AND agent_id=?
+                   AND task_id IS NULL AND candidate_id IS NULL AND withdrawn=0
+                 ORDER BY generation LIMIT 1
+               )""",
+            (island, agent_id, island, agent_id),
+        )
+
+    @classmethod
+    def _recover_worktree_links(cls, db):
+        # Older archives recorded withdrawals only on dispatches. A reused
+        # agent ID alone is insufficient evidence to delete a newer checkout.
+        for task, island, agent, created in db.execute(
+            """SELECT task_id,island,COALESCE(agent_id,task_id),created_at
+               FROM worktrees WHERE status='active' ORDER BY rowid"""
+        ).fetchall():
+            events = db.execute(
+                """SELECT payload FROM events WHERE event_type='task_withdrawn'
+                   AND island=? AND agent_id=? AND ts>=? ORDER BY rowid""",
+                (island, agent, created),
+            )
+            for (payload,) in events:
+                generation = json.loads(payload).get("generation")
+                if db.execute(
+                    """UPDATE dispatches SET task_id=? WHERE island=? AND agent_id=?
+                       AND generation=? AND withdrawn=1 AND task_id IS NULL""",
+                    (task, island, agent, generation),
+                ).rowcount:
+                    db.execute("UPDATE worktrees SET status='withdrawn' WHERE task_id=?", (task,))
+                    break
+            else:
+                cls.bind_worktree(db, island, agent)
 
     @contextmanager
     def read(self):
@@ -189,7 +238,9 @@ class Archive:
             return [_event(row) for row in reversed(rows)]
 
     def ensure_island(self, db, island):
-        created = db.execute("INSERT OR IGNORE INTO islands VALUES(?,?,0,0,0.70,?)",
+        created = db.execute("INSERT OR IGNORE INTO islands "
+                             "(island,quarantined,generation,stagnation_count,directed_weight,created_at) "
+                             "VALUES(?,?,0,0,0.70,?)",
                              (island, island == "island-genesis", now()))
         if created.rowcount:
             self.emit(db, "island_created", island=island)
