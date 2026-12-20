@@ -1,0 +1,11 @@
+project_name: toy_tsp
+eval_script: eval.py
+objectives:
+  - name: tour_length
+    direction: minimize
+    primary: true
+  - name: runtime_ms
+    direction: minimize
+descriptors:
+  - name: paradigm
+    kind: categorical

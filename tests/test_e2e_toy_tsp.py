@@ -1,0 +1,95 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from conftest import EXAMPLE, INVALID, RANDOMIZED, TWO_OPT, cli, git, make_project
+from darwinia import EvalResult, Workspace
+
+GENESIS = "island-genesis"
+LEGACY = "island-legacy"
+
+
+def test_full_session(tmp_path):
+    root = make_project(tmp_path / "tsp")
+    assert cli(root, "init")["islands"][GENESIS]["quarantined"]
+    seed = cli(root, "archaeology", "seed", "seed_legacy.py", "--island", LEGACY,
+               "--hypothesis", "Greedy warm start")
+    assert seed["valid"] and seed["generation"] == 0
+    checkouts = []
+    for task in ("quick", "deep"):
+        record = cli(root, "worktree", "create", "--island", GENESIS, "--task-id", task, "--agent", task)
+        work = Path(record["path"])
+        assert not (work / "seed_legacy.py").exists()
+        assert Workspace.open(work).root == root
+        assert list(Workspace.open(work).status()["islands"]) == [GENESIS]
+        with pytest.raises(ValueError):
+            Workspace.open(work).mycelium.bridge(LEGACY, GENESIS)
+        checkouts.append(work)
+
+    def submit(work, agent, code, name, track="directed"):
+        path = work / name
+        path.write_text(code)
+        git(work, "add", name)
+        git(work, "commit", "-qm", f"Add {name}")
+        return cli(work, "submit", name, "--island", GENESIS, "--role", "paradigm_breaker",
+                   "--tier", "frontier", "--agent", agent, "--track", track,
+                   "--hypothesis", "Improve edge choice", "--delta", "Change search", "--stage", "full")
+
+    fast, deep = checkouts
+    bad = submit(fast, "quick", INVALID, "bad.py")
+    assert bad["stage_reached"] == "smoke" and not bad["valid"]
+    cli(root, "log", "--type", "task_dispatched", "--role", "orchestrator", "--agent", "lead",
+        "--island", GENESIS, "--payload", '{"agents":["quick","deep"]}')
+    quick = submit(fast, "quick", RANDOMIZED, "quick.py", "mathematical")
+    improved = submit(deep, "deep", TWO_OPT, "opt.py")
+    assert quick["generation"] == improved["generation"] == 2
+    assert improved["worktree_branch"] == "darwinia/island-genesis/deep"
+    assert quick["valid"] and improved["valid"]
+    assert improved["metrics"]["tour_length"] < seed["metrics"]["tour_length"] < quick["metrics"]["tour_length"]
+    assert len(improved["diagnostics"]["sub_scores"]) == 10
+    assert improved["metrics"]["runtime_ms"] >= 0
+    status = cli(root, "status", "--compact")
+    genesis = status["islands"][GENESIS]
+    assert genesis["niches"] == 2
+    expected = {improved["id"]}
+    if quick["metrics"]["runtime_ms"] < improved["metrics"]["runtime_ms"]:
+        expected.add(quick["id"])
+    assert {c["id"] for c in genesis["pareto"]} == expected
+    assert "permutation" in cli(root, "autopsy", "--island", GENESIS)[0]["failure_reason"]
+    bridge = cli(root, "mycelium", "bridge", LEGACY, GENESIS)
+    assert any(p["candidate_b"] == improved["id"] and "tour_length" in p["objectives"] for p in bridge)
+    bundle = tmp_path / "run.tar.gz"
+    cli(root, "mycelium", "export", str(bundle))
+    peer = make_project(tmp_path / "peer")
+    Workspace.init(peer)
+    assert cli(peer, "mycelium", "merge", str(bundle))["imported"] == 3
+    assert cli(peer, "mycelium", "merge", str(bundle))["imported"] == 0
+    for task in ("quick", "deep"):
+        cli(root, "worktree", "prune", task)
+    ws = Workspace.open(root)
+    assert not ws.worktree.list()
+    assert ws.archive.blob_path(improved["code_sha256"]).read_text() == TWO_OPT
+    events = ws.archive.events()
+    assert [json.loads(line) for line in ws.archive.telemetry.read_text().splitlines()] == events
+    assert {"initialized", "worktree_created", "task_dispatched", "job_queued", "job_started",
+            "stage_finished", "job_done", "job_failed", "pareto_improved", "weight_adjusted",
+            "autopsy_logged", "mycelium_exported", "worktree_pruned"} <= {e["event_type"] for e in events}
+    assert [e["payload"]["stage"] for e in events if e["event_type"] == "stage_finished"
+            and e["candidate_id"] == bad["id"]] == ["smoke"]
+
+
+@pytest.mark.parametrize("stage,size", [("smoke", 1), ("proxy", 3), ("full", 10)])
+def test_fixed_instances(stage, size):
+    def run():
+        raw = subprocess.check_output([sys.executable, "-B", str(EXAMPLE / "eval.py"),
+                                      "--candidate", str(EXAMPLE / "seed_legacy.py"), "--stage", stage])
+        return EvalResult.model_validate_json(raw)
+    first, second = run(), run()
+    assert first.valid and first.metrics["tour_length"] == second.metrics["tour_length"]
+    assert len(first.diagnostics["sub_scores"]) == size
+    assert first.descriptors["paradigm"] == "nearest_neighbor"
+    if stage == "smoke":
+        assert first.metrics["runtime_ms"] < 50

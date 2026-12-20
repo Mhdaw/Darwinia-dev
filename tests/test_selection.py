@@ -1,0 +1,213 @@
+from itertools import permutations
+from uuid import UUID
+
+import pytest
+
+from darwinia.models import Candidate, ProjectConfig
+from darwinia.selection import (
+    adjust_weight,
+    build_grid,
+    cell_key,
+    compute_pareto_front,
+    sample,
+)
+
+GENESIS = "island-genesis"
+LEGACY = "island-legacy"
+
+
+@pytest.fixture
+def config():
+    return ProjectConfig(
+        project_name="selection",
+        eval_sha256="b" * 64,
+        objectives=[
+            {"name": "time", "direction": "minimize", "primary": False},
+            {"name": "accuracy", "direction": "maximize", "primary": True},
+        ],
+        descriptors=[
+            {"name": "family", "kind": "categorical"},
+            {"name": "cost", "kind": "binned", "bins": [1, 2]},
+        ],
+        stagnation_window=2,
+    )
+
+
+def candidate(i, accuracy, time, *, island=GENESIS, family="A", cost=0, **overrides):
+    data = dict(
+        id=str(UUID(int=i, version=4)), code_sha256=f"{i:064x}",
+        island=island, generation=i, track="directed", role="mutator",
+        tier="mid", agent_id="test", worktree_branch=None, parent_ids=[],
+        hypothesis="Try a different representation", mechanism_delta="New encoding",
+        stage_reached="full", valid=True, metrics={"time": time, "accuracy": accuracy},
+        descriptors={"family": family, "cost": cost}, diagnostics={}, failure_reason=None,
+        created_at="2026-01-01T00:00:00Z",
+    )
+    return Candidate(**(data | overrides))
+
+
+def test_front_respects_directions_ties_and_stage(config):
+    fast = candidate(1, 80, 2)
+    accurate = candidate(2, 90, 4)
+    tie = candidate(3, 90, 4)
+    dominated = candidate(4, 80, 5)
+    partial = candidate(5, 100, 1, stage_reached="proxy")
+    invalid = candidate(6, 100, 1, valid=False, failure_reason="timeout")
+    for order in permutations([fast, accurate, tie, dominated]):
+        rows = [partial, *order, invalid]
+        assert compute_pareto_front(rows, config.objectives) == [accurate, tie, fast]
+        assert sample(rows, config, GENESIS, "exploit", 1, seed=5) == [accurate]
+
+
+def test_niche_boundaries_and_stable_elites(config):
+    rows = [
+        candidate(1, 75, 4), candidate(2, 99, 5, cost=1),
+        candidate(3, 99, 3, cost=1.5), candidate(4, 70, 5, cost=2),
+        candidate(5, 80, 3, family="B"), candidate(6, 100, 2, stage_reached="smoke"),
+    ]
+    assert build_grid(reversed(rows), config) == {
+        ("A", 0): rows[0], ("A", 1): rows[2], ("A", 2): rows[3], ("B", 0): rows[4]
+    }
+    assert cell_key(candidate(7, 95, 4, cost=9), config) == ("A", 2)
+    assert list(build_grid(rows, config.model_copy(update={"descriptors": []}))) == [()]
+
+
+def test_legacy_age_and_quality_do_not_evict_genesis(config):
+    young = candidate(1, 70, 4)
+    other = candidate(2, 60, 5, family="B")
+    old = candidate(99, 100, 1, island=LEGACY)
+    rows = [old, young, other]
+    assert compute_pareto_front(rows, config.objectives) == [old, young]
+    with pytest.raises(ValueError, match="separate"):
+        build_grid(rows, config)
+    for mode in ("exploit", "explore", "crossover"):
+        parents = sample(rows, config, GENESIS, mode, 2, seed=77)
+        assert parents and young in parents and old not in parents
+        assert parents == sample(reversed(rows), config, GENESIS, mode, 2, seed=77)
+        assert sample([old], config, GENESIS, mode, 2, seed=77) == []
+
+
+def test_ucb_prioritizes_unseen_then_under_sampled_niches(config):
+    rows = [
+        candidate(1, 90, 2),
+        candidate(2, 75, 3, family="B"),
+        candidate(3, 60, 4, family="C"),
+    ]
+    counts = {("A", 0): 100, ("B", 0): 1}
+    assert sample(rows, config, GENESIS, "explore", 3, seed=8, counts=counts) == [
+        rows[2], rows[1], rows[0]
+    ]
+    assert counts == {("A", 0): 100, ("B", 0): 1}
+
+
+def test_crossover_anchors_in_target_and_maximizes_distance(config):
+    anchor = candidate(1, 90, 4, island="island-lab")
+    nearby = candidate(2, 95, 3, island="island-lab", cost=1)
+    distant = candidate(3, 85, 2, island=LEGACY, family="B", cost=2)
+    rows = [nearby, distant, anchor]
+    assert sample(rows, config, "island-lab", "crossover", 2, seed=19) == [anchor, distant]
+    assert sample(rows, config, "island-lab", "crossover", 4, seed=19) == [
+        anchor, distant, nearby
+    ]
+
+
+def test_directed_weight_recovery_and_bounds(config):
+    weight, stagnant = 0.70, 0
+    history = []
+    for gain in [False, False, False, False, False, True, True]:
+        weight, stagnant = adjust_weight(weight, stagnant, gain, config)
+        history.append((weight, stagnant))
+    assert history == [
+        (0.70, 1), (0.55, 2), (0.40, 3), (0.25, 4), (0.25, 5), (0.35, 0), (0.45, 0)
+    ]
+    assert adjust_weight(0.75, 0, True, config) == (0.80, 0)
+
+
+def test_sampling_rejects_bad_requests(config):
+    with pytest.raises(ValueError, match="mode"):
+        sample([], config, GENESIS, "random", 1, seed=3)
+    with pytest.raises(ValueError, match="positive"):
+        sample([], config, GENESIS, "exploit", 0, seed=3)
+
+
+def test_persistent_session_and_batch_order(config, tmp_path):
+    from darwinia.archive import Archive
+    from darwinia.selection import Evolution
+
+    archive = Archive(tmp_path)
+    evolution = Evolution(archive, config)
+    with archive.transaction() as db:
+        evolution.dispatch(db, GENESIS, ["a", "b"])
+        for i, agent in enumerate(("a", "b", "c"), 1):
+            c = candidate(i, 100 - i, i, family=agent)
+            generation = evolution.assign(db, GENESIS, agent, c.id)
+            assert generation == (1 if i < 3 else 2)
+            archive.add_candidate(db, c.model_copy(update={"generation": generation}))
+            db.execute("INSERT INTO jobs(job_id,candidate_id,target_stage,status) VALUES(?,?,'full','queued')",
+                       (agent, c.id))
+    for i, agent in [(3, "c"), (2, "b"), (1, "a")]:
+        with archive.transaction() as db:
+            db.execute("UPDATE jobs SET status='done' WHERE job_id=?", (agent,))
+            evolution.finish(db, archive.candidates(GENESIS, db)[i-1])
+        if i > 1:
+            assert not archive.events(event_type="generation_finished")
+    assert len(archive.events(event_type="weight_adjusted")) == 1
+    assert [e["payload"]["stagnation_count"] for e in archive.events(event_type="generation_finished")] == [0, 1]
+    first = evolution.draw(GENESIS, "explore", 1, seed=18)
+    second = Evolution(Archive(tmp_path), config).draw(GENESIS, "explore", 1, seed=18)
+    assert first != second
+
+
+def test_withdrawal_unblocks_later_generations_in_order(config, tmp_path):
+    from darwinia.archive import Archive
+    from darwinia.selection import Evolution
+
+    archive = Archive(tmp_path)
+    evolution = Evolution(archive, config)
+    with archive.transaction() as db:
+        evolution.dispatch(db, GENESIS, ["ready", "absent"])
+        for i, agent in enumerate(("ready", "later"), 1):
+            c = candidate(i, 100 - i, i, agent_id=agent)
+            assert evolution.assign(db, GENESIS, agent, c.id) == i
+            archive.add_candidate(db, c)
+            db.execute("INSERT INTO jobs(job_id,candidate_id,target_stage,status) VALUES(?,?,'full','done')",
+                       (agent, c.id))
+            evolution.finish(db, c)
+        with pytest.raises(ValueError, match="unsubmitted"):
+            evolution.withdraw(db, GENESIS, 1, "ready")
+        assert db.execute("SELECT SUM(closed) FROM generations").fetchone()[0] == 0
+        evolution.withdraw(db, GENESIS, 1, "absent")
+        with pytest.raises(ValueError, match="unsubmitted"):
+            evolution.withdraw(db, GENESIS, 1, "absent")
+        assert db.execute("SELECT SUM(closed) FROM generations").fetchone()[0] == 2
+
+    events = archive.events(event_type="generation_finished")
+    assert [e["payload"]["generation"] for e in events] == [1, 2]
+    assert [e["payload"]["stagnation_count"] for e in events] == [0, 1]
+
+
+def test_withdrawn_batch_is_neutral_and_slots_cannot_be_reused(config, tmp_path):
+    from darwinia.archive import Archive
+    from darwinia.selection import Evolution
+
+    archive = Archive(tmp_path)
+    evolution = Evolution(archive, config)
+    with archive.transaction() as db:
+        evolution.dispatch(db, GENESIS, ["a", "b"])
+        evolution.dispatch(db, LEGACY, ["a"])
+        evolution.withdraw(db, GENESIS, 1, "a")
+        c = candidate(2, 80, 5, agent_id="a")
+        assert evolution.assign(db, GENESIS, "a", c.id) == 2
+        archive.add_candidate(db, c)
+        db.execute("INSERT INTO jobs(job_id,candidate_id,target_stage,status) VALUES('a',?,'full','queued')",
+                   (c.id,))
+        evolution.withdraw(db, GENESIS, 1, "b")
+        with pytest.raises(ValueError, match="unsubmitted"):
+            evolution.withdraw(db, GENESIS, 2, "a")
+        assert [tuple(row) for row in db.execute(
+            "SELECT island,generation,closed FROM generations ORDER BY island,generation"
+        )] == [(GENESIS, 1, 1), (GENESIS, 2, 0), (LEGACY, 1, 0)]
+        assert tuple(db.execute(
+            "SELECT directed_weight,stagnation_count FROM islands WHERE island=?", (GENESIS,)
+        ).fetchone()) == (0.70, 0)
+    assert not archive.events(event_type="weight_adjusted")
