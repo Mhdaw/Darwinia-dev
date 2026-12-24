@@ -17,8 +17,8 @@ from darwinia.config import lock_config
 from darwinia.models import Candidate
 from darwinia.mycelium import Mycelium
 
-LEGACY = "island-legacy"
-GENESIS = "island-genesis"
+legacy_island = "island-legacy"
+genesis_island = "island-genesis"
 
 
 def workspace(path, score=12):
@@ -61,15 +61,15 @@ def add(ws, island, score, *, time=5, case=4, parent=None, directory=False, fami
 
 def test_elite_closure_facts_and_provenance_across_two_hops(tmp_path):
     a, b, c = [workspace(tmp_path / name) for name in "abc"]
-    parent = add(a, LEGACY, 2)
-    elite = add(a, LEGACY, 9, parent=parent, directory=True)
-    other_cell = add(a, LEGACY, 3, family="b")
-    evidence = add(a, LEGACY, 4)
+    parent = add(a, legacy_island, 2)
+    elite = add(a, legacy_island, 9, parent=parent, directory=True)
+    other_cell = add(a, legacy_island, 3, family="b")
+    evidence = add(a, legacy_island, 4)
     fact_id = a.archive.add_fact("The fixture supports an empty directory", evidence.id)
-    add(a, LEGACY, 1)
-    add(a, GENESIS, 10)
+    add(a, legacy_island, 1)
+    add(a, genesis_island, 10)
     path = tmp_path / "bundle.tar.gz"
-    report = a.export(path, islands=[LEGACY])
+    report = a.export(path, islands=[legacy_island])
     assert report["candidates"] == 4 and report["facts"] == 1
     with pytest.raises(FileExistsError):
         a.export(path)
@@ -89,17 +89,17 @@ def test_elite_closure_facts_and_provenance_across_two_hops(tmp_path):
     b.export(relay, islands=["island-peer"])
     c.merge(relay)
     with c.archive.read() as db:
-        assert {r[0] for r in db.execute("SELECT source_island FROM candidates")} == {LEGACY}
+        assert {r[0] for r in db.execute("SELECT source_island FROM candidates")} == {legacy_island}
         assert db.execute("SELECT fact_id FROM verified_facts").fetchone()[0] == fact_id
 
 
 def test_bridges_include_subcase_only_and_minimizing_objective(tmp_path):
     ws = workspace(tmp_path / "local")
-    anchor = add(ws, LEGACY, 12)
-    fast = add(ws, GENESIS, 10, time=3)
-    specialist = add(ws, GENESIS, 8, time=6, case=8)
-    add(ws, GENESIS, 6, time=9)
-    matches = {r["candidate_b"]: r for r in ws.bridge(LEGACY, GENESIS)}
+    anchor = add(ws, legacy_island, 12)
+    fast = add(ws, genesis_island, 10, time=3)
+    specialist = add(ws, genesis_island, 8, time=6, case=8)
+    add(ws, genesis_island, 6, time=9)
+    matches = {r["candidate_b"]: r for r in ws.bridge(legacy_island, genesis_island)}
     assert set(matches) == {fast.id, specialist.id}
     assert matches[fast.id]["candidate_a"] == anchor.id
     assert matches[fast.id]["objectives"] == ["time"]
@@ -109,12 +109,12 @@ def test_bridges_include_subcase_only_and_minimizing_objective(tmp_path):
 
 def test_genesis_rejects_foreign_remapping_and_ancestry(tmp_path):
     source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
-    parent = add(source, LEGACY, 3)
+    parent = add(source, legacy_island, 3)
     path = tmp_path / "foreign.tar.gz"
     source.export(path)
     with pytest.raises(ValueError, match="Genesis"):
-        dest.merge(path, target_island=GENESIS)
-    add(source, GENESIS, 4, parent=parent)
+        dest.merge(path, target_island=genesis_island)
+    add(source, genesis_island, 4, parent=parent)
     mixed = tmp_path / "mixed.tar.gz"
     source.export(mixed)
     with pytest.raises(ValueError, match="Genesis"):
@@ -126,7 +126,7 @@ def test_genesis_rejects_foreign_remapping_and_ancestry(tmp_path):
 def test_reverification_uses_local_evaluator_and_checks_evidence(tmp_path, score):
     source = workspace(tmp_path / "source")
     destination = workspace(tmp_path / "target", score)
-    c = add(source, GENESIS, 10)
+    c = add(source, genesis_island, 10)
     source.archive.add_fact("Fixture supports this candidate", c.id)
     path = tmp_path / "sync.tar.gz"
     source.export(path)
@@ -145,7 +145,7 @@ def test_reverification_uses_local_evaluator_and_checks_evidence(tmp_path, score
 
 def test_corrupt_blob_is_rejected_before_publication(tmp_path):
     source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
-    add(source, GENESIS, 10)
+    add(source, genesis_island, 10)
     path = tmp_path / "sync.tar.gz"
     source.export(path)
     corrupt = tmp_path / "corrupt.tar.gz"
@@ -165,12 +165,12 @@ def test_pending_work_is_excluded_until_completed(tmp_path):
     source, dest = workspace(tmp_path / "source"), workspace(tmp_path / "dest")
     path = source.archive.root / "queued.py"
     path.write_text("value = 1\n")
-    queued = Candidate(code_sha256=source.archive.snapshot(path), island=GENESIS)
+    queued = Candidate(code_sha256=source.archive.snapshot(path), island=genesis_island)
     with source.archive.transaction() as db:
         source.archive.add_candidate(db, queued)
         source.broker.enqueue(db, queued, "full")
-    child = add(source, GENESIS, 8, parent=queued)
-    previous = add(source, GENESIS, 7)
+    child = add(source, genesis_island, 8, parent=queued)
+    previous = add(source, genesis_island, 7)
     before = tmp_path / "queued.tar.gz"
     assert source.export(before, elites_only=False)["candidates"] == 1
     assert dest.merge(before)["imported"] == 1
@@ -187,7 +187,7 @@ def test_pending_work_is_excluded_until_completed(tmp_path):
 
 def test_import_then_verify_once_preserves_uuid_and_origin(tmp_path):
     source, dest = workspace(tmp_path / "source"), workspace(tmp_path / "dest")
-    foreign = add(source, LEGACY, 10)
+    foreign = add(source, legacy_island, 10)
     path = tmp_path / "initial.tar.gz"
     source.export(path)
     assert dest.merge(path, target_island="peer")["imported"] == 1
@@ -198,19 +198,19 @@ def test_import_then_verify_once_preserves_uuid_and_origin(tmp_path):
     verified = dest.archive.get_candidate(foreign.id)
     assert verified.metrics["score"] == 12 and verified.island == "peer"
     with dest.archive.read() as db:
-        assert db.execute("SELECT source_island FROM candidates").fetchone()[0] == LEGACY
+        assert db.execute("SELECT source_island FROM candidates").fetchone()[0] == legacy_island
         assert db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
 
 
 def test_completed_bundle_repairs_older_unverified_import(tmp_path):
     source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
-    candidate = add(source, LEGACY, 13)
+    candidate = add(source, legacy_island, 13)
     path = tmp_path / "finished.tar.gz"
     source.export(path)
     # Model a legacy --all import of a queued submission: no local job was created.
     pending = Candidate(id=candidate.id, code_sha256=candidate.code_sha256, island="peer")
     with dest.archive.transaction() as db:
-        dest.archive.add_candidate(db, pending, source_island=LEGACY)
+        dest.archive.add_candidate(db, pending, source_island=legacy_island)
     dest.merge(path)
     local = dest.archive.get_candidate(candidate.id)
     assert local.valid and local.stage_reached == "full" and local.metrics == candidate.metrics
@@ -222,7 +222,7 @@ def test_cpp_suffix_survives_transfer_and_broker_reverification(tmp_path):
     source = workspace(tmp_path / "source")
     file = source.archive.root / "solver.cpp"
     file.write_text("int main() { return 0; }\n")
-    candidate = Candidate(code_sha256=source.archive.snapshot(file), island=GENESIS,
+    candidate = Candidate(code_sha256=source.archive.snapshot(file), island=genesis_island,
                           valid=True, stage_reached="full", metrics={"score": 12, "time": 3},
                           descriptors={"family": "compiled"})
     with source.archive.transaction() as db:
@@ -250,11 +250,11 @@ def test_cpp_suffix_survives_transfer_and_broker_reverification(tmp_path):
 
 def test_legacy_bundle_without_suffix_and_single_entry_directory(tmp_path):
     source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
-    candidate = add(source, LEGACY, 8)
+    candidate = add(source, legacy_island, 8)
     directory = tmp_path / "code"
     directory.mkdir()
     (directory / "candidate.cpp").write_text("int main() {}")
-    folder = Candidate(code_sha256=source.archive.snapshot(directory), island=GENESIS,
+    folder = Candidate(code_sha256=source.archive.snapshot(directory), island=genesis_island,
                        stage_reached="full", valid=True, metrics={"score": 7, "time": 4},
                        descriptors={"family": "folder"})
     with source.archive.transaction() as db:
@@ -288,7 +288,7 @@ def rewrite(source, target, change):
 ])
 def test_bundle_cannot_write_outside_its_blobs(tmp_path, name):
     source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
-    candidate = add(source, LEGACY, 1, directory=True)
+    candidate = add(source, legacy_island, 1, directory=True)
     path = tmp_path / "sync.tar.gz"
     source.export(path)
 
@@ -307,7 +307,7 @@ def test_names_with_backslashes_survive_an_exchange(tmp_path):
     folder = tmp_path / "solver"
     folder.mkdir()
     (folder / "a\\b.txt").write_text("legal on POSIX")
-    candidate = Candidate(code_sha256=source.archive.snapshot(folder), island=LEGACY, stage_reached="full",
+    candidate = Candidate(code_sha256=source.archive.snapshot(folder), island=legacy_island, stage_reached="full",
                           valid=True, metrics={"score": 1, "time": 1}, descriptors={"family": "a"})
     with source.archive.transaction() as db:
         source.archive.add_candidate(db, candidate)
@@ -319,7 +319,7 @@ def test_names_with_backslashes_survive_an_exchange(tmp_path):
 @pytest.mark.parametrize("damage", ["checksum", "cut", "scores"])
 def test_damaged_bundle_is_rejected(tmp_path, damage):
     source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
-    add(source, LEGACY, 1)
+    add(source, legacy_island, 1)
     path = tmp_path / "sync.tar.gz"
     source.export(path)
     data = bytearray(path.read_bytes())
@@ -341,9 +341,9 @@ def test_damaged_bundle_is_rejected(tmp_path, damage):
 
 def test_conflicting_identities_import_nothing(tmp_path):
     source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
-    known = add(source, LEGACY, 1)
-    add(source, LEGACY, 2)
-    other = Candidate(id=known.id, code_sha256="a" * 64, island=LEGACY)
+    known = add(source, legacy_island, 1)
+    add(source, legacy_island, 2)
+    other = Candidate(id=known.id, code_sha256="a" * 64, island=legacy_island)
     with dest.archive.transaction() as db:
         dest.archive.add_candidate(db, other)
     source.export(tmp_path / "sync.tar.gz", elites_only=False)
@@ -354,7 +354,7 @@ def test_conflicting_identities_import_nothing(tmp_path):
 
 def test_failed_export_leaves_no_partial_file(tmp_path):
     source = workspace(tmp_path / "s")
-    candidate = add(source, LEGACY, 1)
+    candidate = add(source, legacy_island, 1)
     stored = source.archive.blob_path(candidate.code_sha256)
     stored.chmod(0o644)
     stored.write_text("damaged")
@@ -362,13 +362,13 @@ def test_failed_export_leaves_no_partial_file(tmp_path):
     with pytest.raises(ValueError, match="integrity"):
         source.export(path)
     assert not path.exists()
-    source.archive.snapshot(source.archive.root / f"{LEGACY}-1")
+    source.archive.snapshot(source.archive.root / f"{legacy_island}-1")
     assert source.export(path)["blobs"] == 1
 
 
 def test_interrupted_reverification_resumes(tmp_path, monkeypatch):
     source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d", 7)
-    candidate = add(source, LEGACY, 1)
+    candidate = add(source, legacy_island, 1)
     source.archive.add_fact("Fixture supports this candidate", candidate.id)
     path = tmp_path / "sync.tar.gz"
     source.export(path)
@@ -389,7 +389,7 @@ def test_interrupted_reverification_resumes(tmp_path, monkeypatch):
 
 def test_same_bytes_under_another_name_do_not_block_a_teammate(tmp_path):
     source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
-    candidate = add(source, LEGACY, 1)
+    candidate = add(source, legacy_island, 1)
     local = tmp_path / "solver.py"
     local.write_text("value = 1\n")
     dest.archive.snapshot(local)
@@ -406,11 +406,11 @@ def test_bundle_keeps_executables_and_leaves_out_the_local_account(tmp_path):
     for name, mode in (("run.sh", 0o755), ("notes.txt", 0o644)):
         (folder / name).write_text(name)
         (folder / name).chmod(mode)
-    candidate = Candidate(code_sha256=source.archive.snapshot(folder), island=LEGACY, stage_reached="full",
+    candidate = Candidate(code_sha256=source.archive.snapshot(folder), island=legacy_island, stage_reached="full",
                           valid=True, metrics={"score": 1, "time": 1}, descriptors={"family": "a"})
     with source.archive.transaction() as db:
         source.archive.add_candidate(db, candidate)
-    add(source, LEGACY, 2)
+    add(source, legacy_island, 2)
     path = tmp_path / "sync.tar.gz"
     source.export(path)
     with tarfile.open(path) as stream:
@@ -422,14 +422,14 @@ def test_bundle_keeps_executables_and_leaves_out_the_local_account(tmp_path):
 
 def test_strongest_bridges_come_first_with_paths(tmp_path):
     ws = workspace(tmp_path / "local")
-    anchor = add(ws, LEGACY, 5)
-    add(ws, GENESIS, 1, time=4)
-    best = add(ws, GENESIS, 6, time=3, case=8)
-    pairs = ws.bridge(LEGACY, GENESIS)
+    anchor = add(ws, legacy_island, 5)
+    add(ws, genesis_island, 1, time=4)
+    best = add(ws, genesis_island, 6, time=3, case=8)
+    pairs = ws.bridge(legacy_island, genesis_island)
     assert [len(p["objectives"]) + len(p["sub_scores"]) for p in pairs] == [3, 1]
     assert Path(pairs[0]["path_a"]).read_text() == "value = 5\n" and pairs[0]["candidate_a"] == anchor.id
     assert Path(pairs[0]["path_b"]).read_text() == "value = 6\n" and pairs[0]["candidate_b"] == best.id
-    result = subprocess.run(["darwinia", "mycelium", "bridge", LEGACY, GENESIS, "--limit", "1", "--json"],
+    result = subprocess.run(["darwinia", "mycelium", "bridge", legacy_island, genesis_island, "--limit", "1", "--json"],
                             cwd=ws.archive.root, capture_output=True, text=True, timeout=30)
     assert json.loads(result.stdout) == pairs[:1] and "out of 2" in result.stderr
 
@@ -437,21 +437,21 @@ def test_strongest_bridges_come_first_with_paths(tmp_path):
 def test_import_sets_the_baseline_and_earns_no_progress(tmp_path):
     source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
     # The peer numbers its generations independently, so this one matches the open local batch.
-    foreign = add(source, LEGACY, 20, time=1, parent=add(source, LEGACY, 2))
+    foreign = add(source, legacy_island, 20, time=1, parent=add(source, legacy_island, 2))
     path = tmp_path / "sync.tar.gz"
     source.export(path)
     ws = Workspace.open(dest.archive.root)
     solver = ws.root / "solver.py"
     solver.write_text("value = 11")
     ws.archaeology.seed_legacy(solver)
-    assert ws.status()["islands"][LEGACY]["stagnation_anchor"] == 12
-    ws.log_event("task_dispatched", "ops", "lead", {"agents": ["a"]}, LEGACY)
+    assert ws.status()["islands"][legacy_island]["stagnation_anchor"] == 12
+    ws.log_event("task_dispatched", "ops", "lead", {"agents": ["a"]}, legacy_island)
     solver.write_text("value = 12")
-    ws.submit(solver, island=LEGACY, agent_id="a", wait=False)
+    ws.submit(solver, island=legacy_island, agent_id="a", wait=False)
     ws.mycelium.merge(path)
-    assert ws.status()["islands"][LEGACY]["stagnation_anchor"] == 20
+    assert ws.status()["islands"][legacy_island]["stagnation_anchor"] == 20
     ws.broker.run_worker()  # The local score of 12 is worse than the imported one.
-    state = ws.status()["islands"][LEGACY]
+    state = ws.status()["islands"][legacy_island]
     assert (state["stagnation_count"], state["stagnation_anchor"]) == (1, 20)
     assert [e["candidate_id"] for e in ws.archive.events(event_type="pareto_improved")] == []
     assert state["pareto"][0]["id"] == foreign.id

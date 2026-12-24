@@ -16,7 +16,7 @@ from operator import index
 from pathlib import Path
 from statistics import fmean
 
-CASES = {
+cases = {
     "smoke": (8, (11,)),
     "proxy": (20, (101, 102, 103)),
     "full": (30, tuple(range(1001, 1011))),
@@ -37,7 +37,7 @@ def load_solver(path):
 
 
 def evaluate(path, stage):
-    size, seeds = CASES[stage]
+    size, seeds = cases[stage]
     scores, times = {}, []
     diagnostics = {"sub_scores": scores, "cities": size}
     result = dict(stage=stage, valid=False, metrics={}, descriptors={},
@@ -75,7 +75,7 @@ def evaluate(path, stage):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--candidate", required=True, type=Path)
-    parser.add_argument("--stage", required=True, choices=CASES)
+    parser.add_argument("--stage", required=True, choices=cases)
     args = parser.parse_args()
     # Candidates and the programs they start may print. Only the result goes to standard output.
     with os.fdopen(os.dup(1), "w") as output:

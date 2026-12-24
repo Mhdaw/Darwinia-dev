@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .archive import Archive, columns
 from .archaeology import Archaeology
-from .broker import STAGES, Broker
+from .broker import Broker, stages
 from .config import check_inputs, load_config, lock_config, verify_evaluator
 from .models import Candidate, ProjectConfig, new_id
 from .mycelium import Mycelium
@@ -12,8 +12,8 @@ from .selection import (
 )
 from .worktree import WorktreeManager, primary_checkout, resolve_root
 
-GENESIS = "island-genesis"
-LEGACY = "island-legacy"
+genesis_island = "island-genesis"
+legacy_island = "island-legacy"
 
 
 def summarize(archive, config, db, island=None, compact=False):
@@ -91,7 +91,7 @@ class Workspace:
         config = lock_config(project)
         archive = Archive(project, directed_weight=config.initial_directed_weight)
         with archive.transaction() as db:
-            for island in (LEGACY, GENESIS):
+            for island in (legacy_island, genesis_island):
                 archive.ensure_island(db, island)
             if not db.execute("SELECT 1 FROM events WHERE event_type='initialized'").fetchone():
                 archive.emit(db, "initialized", payload={"project_name": config.project_name})
@@ -131,14 +131,14 @@ class Workspace:
         return owner
 
     def _scope(self, island):
-        if self._managed and self._managed["island"] == GENESIS:
-            if island not in (GENESIS, None):
+        if self._managed and self._managed["island"] == genesis_island:
+            if island not in (genesis_island, None):
                 raise ValueError("Genesis is restricted to its own history")
-            return GENESIS
+            return genesis_island
         return island
 
     def _orchestrator_only(self):
-        if self._scope(None) == GENESIS:
+        if self._scope(None) == genesis_island:
             raise ValueError("Use the primary workspace for cross-island operations")
 
     @property
@@ -176,7 +176,7 @@ class Workspace:
                  "diagnostics": c.diagnostics, "descriptors": c.descriptors,
                  "path": str(self.archive.blob_path(c.code_sha256))} for c in parents]
 
-    def submit(self, path, island=GENESIS, role="mutator", tier="human", agent_id="local",
+    def submit(self, path, island=genesis_island, role="mutator", tier="human", agent_id="local",
                hypothesis="", track="directed", parent_ids=None, mechanism_delta="",
                stage="full", wait=True):
         self._scope(island)
@@ -184,18 +184,18 @@ class Workspace:
         owner = self._managed or self._owner(file.resolve())
         if owner and (owner["island"] != island or not file.resolve().is_relative_to(owner["path"])):
             raise ValueError("Candidate must belong to the submitting worktree and island")
-        if track == "seed" and (island == GENESIS or parent_ids):
+        if track == "seed" and (island == genesis_island or parent_ids):
             raise ValueError("Legacy seeds cannot have parents or enter Genesis")
-        if stage not in STAGES:
+        if stage not in stages:
             raise ValueError(f"Unknown stage {stage!r}. Use smoke, proxy or full.")
         verify_evaluator(self.root, self.config)
         digest = self.archive.snapshot(file)
         with self.archive.transaction() as db:
             parents = [self.archive.get_candidate(parent_id, db) for parent_id in parent_ids or []]
-            if island == GENESIS and any(parent.island != GENESIS for parent in parents):
+            if island == genesis_island and any(parent.island != genesis_island for parent in parents):
                 raise ValueError("Genesis cannot inherit external parents")
-            if island == GENESIS and db.execute(
-                "SELECT 1 FROM candidates WHERE code_sha256=? AND island!=?", (digest, GENESIS)
+            if island == genesis_island and db.execute(
+                "SELECT 1 FROM candidates WHERE code_sha256=? AND island!=?", (digest, genesis_island)
             ).fetchone():
                 raise ValueError("Genesis cannot receive code that is archived on another island")
             candidate_id = new_id()

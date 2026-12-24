@@ -14,7 +14,7 @@ from darwinia.broker import Broker
 from darwinia.config import EvaluatorTamperedError, lock_config
 from darwinia.models import Candidate
 
-EVALUATOR = """
+evaluator = """
 import json, os, subprocess, sys, time
 from pathlib import Path
 
@@ -70,7 +70,7 @@ print(json.dumps(result))
 
 @pytest.fixture
 def broker(tmp_path):
-    (tmp_path / "eval.py").write_text(EVALUATOR)
+    (tmp_path / "eval.py").write_text(evaluator)
     (tmp_path / "darwinia.yaml").write_text("""
 project_name: test
 objectives:
@@ -161,7 +161,7 @@ def test_tamper_checked_even_before_cache_hit(broker):
     enqueue(broker, "same")
     broker.run_worker()
     duplicate = enqueue(broker, "same")
-    (broker.archive.root / "eval.py").write_text(EVALUATOR + "\n# changed")
+    (broker.archive.root / "eval.py").write_text(evaluator + "\n# changed")
     with pytest.raises(EvaluatorTamperedError):
         broker.run_worker()
     assert broker.job(duplicate)["status"] == "failed"

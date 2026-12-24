@@ -10,18 +10,18 @@ import pytest
 
 from darwinia import Workspace
 
-EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "toy_tsp"
-RANDOMIZED = """import random
+example_folder = Path(__file__).resolve().parents[1] / "examples" / "toy_tsp"
+randomized_solver = """import random
 PARADIGM = 'randomized'
 def solve(coords):
     order = list(range(len(coords)))
     random.Random(42).shuffle(order)
     return order
 """
-INVALID = """def solve(coords):
+invalid_solver = """def solve(coords):
     return [0] * len(coords)
 """
-TWO_OPT = """from math import dist
+two_opt_solver = """from math import dist
 PARADIGM = 'two_opt'
 def solve(coords):
     n = len(coords)
@@ -74,7 +74,7 @@ def process_ended(pid):
 def make_project(root):
     root.mkdir()
     for name in ("eval.py", "darwinia.yaml", "problem.md", "seed_legacy.py"):
-        shutil.copyfile(EXAMPLE / name, root / name)
+        shutil.copyfile(example_folder / name, root / name)
     git(root, "init", "-q")
     git(root, "config", "user.name", "Local Tester")
     git(root, "config", "user.email", "tester@localhost")
@@ -88,7 +88,7 @@ def tsp_workspace(tmp_path):
     root = make_project(tmp_path / "tsp")
     ws = Workspace.init(root)
     ws.archaeology.seed_legacy("seed_legacy.py")
-    for agent, solver in [("mistake", INVALID), ("explorer", RANDOMIZED), ("repair", TWO_OPT)]:
+    for agent, solver in [("mistake", invalid_solver), ("explorer", randomized_solver), ("repair", two_opt_solver)]:
         path = root / f"{agent}.py"
         path.write_text(solver)
         ws.submit(path, role="mutator", tier="mid", agent_id=agent, hypothesis="Shorten tours")

@@ -3,7 +3,6 @@
 import json
 import math
 import os
-import shutil
 import signal
 import sqlite3
 import subprocess
@@ -22,8 +21,8 @@ from .archive import Archive
 from .config import EvaluatorTamperedError, verify_evaluator
 from .models import Candidate, EvalResult, ProjectConfig, Stage, now
 
-STAGES = ("smoke", "proxy", "full")
-TERMINAL = ("done", "failed", "cached")
+stages = ("smoke", "proxy", "full")
+terminal_states = ("done", "failed", "cached")
 _guard = Path(__file__).with_name("guard.py")
 _max_attempts = 3
 _max_result_bytes = 16 * 2**20
@@ -90,7 +89,7 @@ def _execute(command, cwd, timeout):
 
 def queue_status(archive: Archive, db: sqlite3.Connection) -> dict:
     """Count jobs. A running job whose worker has died is reported as interrupted."""
-    counts = dict.fromkeys(("queued", "running", *TERMINAL, "interrupted"), 0)
+    counts = dict.fromkeys(("queued", "running", *terminal_states, "interrupted"), 0)
     counts.update(db.execute("SELECT status, COUNT(*) FROM jobs GROUP BY status"))
     if counts["running"]:
         # A live worker holds this lock from before it claims a job until the job is terminal.
@@ -117,7 +116,7 @@ class Broker:
         db.execute(
             """INSERT INTO jobs(job_id, candidate_id, target_stage, priority, status, enqueued_at, python)
                VALUES (?, ?, ?, ?, 'queued', ?, ?)""",
-            (job_id, candidate.id, target_stage, STAGES.index(target_stage), now(), sys.executable),
+            (job_id, candidate.id, target_stage, stages.index(target_stage), now(), sys.executable),
         )
         self.archive.emit(db, "job_queued", candidate=candidate,
                           payload={"job_id": job_id, "target_stage": target_stage})
@@ -139,7 +138,7 @@ class Broker:
         processed = 0
 
         def finished():
-            return until_job_id is not None and self.job(until_job_id)["status"] in TERMINAL
+            return until_job_id is not None and self.job(until_job_id)["status"] in terminal_states
 
         while not finished():
             # Only this lock spans a subprocess. SQLite remains available to other clients.
@@ -193,7 +192,7 @@ class Broker:
         job_id = job["job_id"]
         all_cached = True
         try:
-            for stage in STAGES[: job["priority"] + 1]:
+            for stage in stages[: job["priority"] + 1]:
                 evaluator = verify_evaluator(self.archive.root, self.config)
                 key = (candidate.code_sha256, self.config.eval_sha256, stage)
                 with self.archive.read() as db:

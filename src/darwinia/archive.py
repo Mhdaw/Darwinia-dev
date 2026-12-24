@@ -17,7 +17,7 @@ from filelock import FileLock
 from .config import sha256_file
 from .models import Candidate, TelemetryEvent, new_id, now
 
-_SCHEMA = """
+_schema = """
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS candidates (
   id TEXT PRIMARY KEY, code_sha256 TEXT NOT NULL, island TEXT NOT NULL,
@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS dispatches (
   task_id TEXT, PRIMARY KEY(island, generation, agent_id)
 );
 """
-_JSON_FIELDS = ("parent_ids", "metrics", "descriptors", "diagnostics")
+_json_fields = ("parent_ids", "metrics", "descriptors", "diagnostics")
 # Entries that Git, Python and Finder add to a folder. They are not part of a candidate.
 _generated = (".git", "__pycache__", ".DS_Store")
 
@@ -81,7 +81,7 @@ def encode(value):
 def _candidate(row):
     fields = {key: row[key] for key in Candidate.model_fields}
     fields["valid"] = bool(fields["valid"])
-    for key in _JSON_FIELDS:
+    for key in _json_fields:
         fields[key] = json.loads(fields[key])
     return Candidate.model_validate(fields)
 
@@ -121,7 +121,7 @@ class Archive:
             self.flush_events()
 
     def _migrate(self, db):
-        db.executescript(_SCHEMA)
+        db.executescript(_schema)
         db.execute("BEGIN IMMEDIATE")
         if "stagnation_anchor" not in columns(db, "islands"):
             db.execute("ALTER TABLE islands ADD COLUMN stagnation_anchor REAL")
@@ -287,7 +287,7 @@ class Archive:
     def add_candidate(self, db, candidate: Candidate, source_island=None):
         self.ensure_island(db, candidate.island)
         fields = candidate.model_dump()
-        for key in _JSON_FIELDS:
+        for key in _json_fields:
             fields[key] = encode(fields[key])
         fields["source_island"] = source_island or candidate.island
         db.execute(f"INSERT INTO candidates ({','.join(fields)}) VALUES "
