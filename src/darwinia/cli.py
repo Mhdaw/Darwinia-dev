@@ -56,6 +56,8 @@ class _CommandGroup(TyperGroup):
                                     sqlite3.Error, SubprocessError, YAMLError)):
                 # The text of a KeyError is its quoted argument.
                 message, code = str(error.args[0] if isinstance(error, KeyError) else error), 1
+                if isinstance(error, FileNotFoundError) and error.errno and not error.filename:
+                    message = "The current folder no longer exists. Its checkout may have been pruned."
             else:
                 raise
             if json_errors:

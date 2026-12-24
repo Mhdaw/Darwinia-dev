@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -11,9 +12,11 @@ from conftest import cli, make_project, process_ended, wait_until
 from darwinia import Workspace
 
 evaluator = """
-import json, os, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
-Path("evaluator.pid").write_text(str(os.getpid()))
+if Path("hold").exists():
+    solver = subprocess.Popen(["sleep", "60"])
+    Path("started").write_text(json.dumps([os.getppid(), os.getpid(), solver.pid]))
 while Path("hold").exists():
     time.sleep(0.02)
 print(json.dumps(dict(stage=sys.argv[4], valid=True, metrics={"cost": 1}, descriptors={},
@@ -30,11 +33,13 @@ def project(tmp_path):
         "project_name: signals\nobjectives: [{name: cost, direction: minimize, primary: true}]\n")
     (root / "solver.py").write_text("answer = 42")
     Workspace.init(root)
-    return root
+    yield root
+    (root / "hold").unlink(missing_ok=True)  # Otherwise a failed test could leave its evaluator running.
 
 
+@pytest.mark.parametrize("all_of_them", [False, True])
 @pytest.mark.parametrize("number,code", [(signal.SIGTERM, 143), (signal.SIGKILL, -9)])
-def test_stopped_command_takes_its_evaluator_along(project, tmp_path, number, code):
+def test_stopped_command_takes_its_evaluator_along(project, tmp_path, number, code, all_of_them):
     (project / "hold").touch()
     scratch = tmp_path / "scratch"
     scratch.mkdir()
@@ -42,12 +47,16 @@ def test_stopped_command_takes_its_evaluator_along(project, tmp_path, number, co
         ["darwinia", "submit", "solver.py", "--island", "lab", "--role", "mutator", "--tier", "mid",
          "--agent", "a", "--hypothesis", "Wait"],
         cwd=project, env={**os.environ, "TMPDIR": str(scratch)}, stderr=subprocess.PIPE, text=True)
-    started = project / "evaluator.pid"
-    wait_until(lambda: started.exists() and started.read_text())
+    started = project / "started"
+    wait_until(lambda: started.exists() and started.read_text().endswith("]"))
+    guard, process, solver = json.loads(started.read_text())
+    if all_of_them:  # As pkill -f darwinia does, which misses solvers with another name.
+        os.kill(guard, signal.SIGTERM)
+        os.kill(process, signal.SIGTERM)
     submission.send_signal(number)
     error = submission.communicate(timeout=10)[1]
     assert submission.returncode == code and "Traceback" not in error
-    wait_until(lambda: process_ended(int(started.read_text())))
+    wait_until(lambda: process_ended(process) and process_ended(solver) and process_ended(guard))
     if number == signal.SIGTERM:
         assert list(scratch.iterdir()) == []
 
@@ -56,6 +65,29 @@ def test_stopped_command_takes_its_evaluator_along(project, tmp_path, number, co
     (project / "hold").unlink()
     assert cli(project, "broker", "run")["done"] == 1
     assert len(Workspace.open(project).archive.events(event_type="job_requeued")) == 1
+
+
+def test_submission_without_standard_streams(project):
+    command = ("darwinia submit solver.py --island lab --role mutator --tier mid --agent a --hypothesis Quiet "
+               "--stage smoke <&- >&- 2>&-")
+    assert subprocess.run(command, shell=True, cwd=project, timeout=30).returncode == 0
+    assert cli(project, "broker", "status")["done"] == 1
+
+
+def test_command_can_be_stopped_while_the_database_is_locked(project):
+    archive = Workspace.open(project).archive
+    with archive.transaction():
+        waiting = subprocess.Popen(
+            ["darwinia", "log", "--type", "note", "--role", "ops", "--agent", "a"],
+            cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        with pytest.raises(subprocess.TimeoutExpired):
+            waiting.wait(timeout=2)  # It would wait for half a minute.
+        waiting.send_signal(signal.SIGTERM)
+        started = time.monotonic()
+        output, error = waiting.communicate(timeout=20)
+    assert waiting.returncode in (143, -signal.SIGTERM) and output == error == ""
+    assert time.monotonic() - started < 5
+    assert archive.events(event_type="note") == []
 
 
 def test_interrupted_checkout_can_be_created_again(tmp_path):
@@ -77,6 +109,14 @@ def test_interrupted_checkout_can_be_created_again(tmp_path):
     hook.write_text("#!/bin/sh\n")
     record = cli(root, *command)
     assert record["status"] == "active" and (Path(record["path"]) / "problem.md").is_file()
+
+
+def test_command_in_a_folder_that_was_removed(tmp_path):
+    folder = tmp_path / "pruned"
+    folder.mkdir()
+    result = subprocess.run('rmdir "$PWD" && darwinia status --json', shell=True, cwd=folder,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 1 and "no longer exists" in json.loads(result.stderr)["message"]
 
 
 def test_warnings_and_errors_never_mix_with_json_output(tmp_path):

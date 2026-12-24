@@ -122,6 +122,19 @@ def test_genesis_rejects_foreign_remapping_and_ancestry(tmp_path):
     assert not dest.archive.candidates()
 
 
+def test_import_names_genesis_code_that_is_known_from_another_island(tmp_path):
+    source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
+    known, new = (add(source, genesis_island, score) for score in (3, 4))
+    path = tmp_path / "sync.tar.gz"
+    source.export(path, elites_only=False)
+    (dest.archive.root / f"{legacy_island}-3").write_text("value = 3\n")
+    add(dest, legacy_island, 3)
+    with pytest.warns(UserWarning, match="another island") as caught:
+        assert dest.merge(path)["imported"] == 2
+    message, = (str(warning.message) for warning in caught)
+    assert known.id in message and new.id not in message
+
+
 @pytest.mark.parametrize("score", [7, 0])
 def test_reverification_uses_local_evaluator_and_checks_evidence(tmp_path, score):
     source = workspace(tmp_path / "source")
@@ -385,6 +398,26 @@ def test_interrupted_reverification_resumes(tmp_path, monkeypatch):
     assert (report["imported"], report["reverified"], report["facts"]) == (0, 1, 1)
     assert dest.archive.get_candidate(candidate.id).metrics["score"] == 7
     assert dest.merge(path, reverify=True)["reverified"] == 0
+
+    # Too many interruptions end the job, but the same command still brings the result back.
+    with dest.archive.transaction() as db:
+        dest.archive.update_result(db, candidate.model_copy(update={
+            "stage_reached": "none", "valid": False, "metrics": {}, "failure_reason": "interrupted 3 times"}))
+        db.execute("UPDATE jobs SET status='failed', attempts=3")
+    assert dest.merge(path, reverify=True)["reverified"] == 1
+    assert dest.archive.get_candidate(candidate.id).metrics["score"] == 7
+    assert dest.broker.status()["failed"] == 0
+
+
+def test_import_cannot_use_up_the_generations_of_an_island(tmp_path):
+    source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
+    candidate = add(source, legacy_island, 1)
+    with source.archive.transaction() as db:
+        db.execute("UPDATE candidates SET generation=? WHERE id=?", (10**8 + 1, candidate.id))
+    source.export(tmp_path / "sync.tar.gz")
+    with pytest.raises(ValueError, match="Generation 100000001"):
+        dest.merge(tmp_path / "sync.tar.gz")
+    assert dest.archive.candidates() == []
 
 
 def test_same_bytes_under_another_name_do_not_block_a_teammate(tmp_path):

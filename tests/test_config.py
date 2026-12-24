@@ -80,9 +80,10 @@ def test_every_setting_is_locked(root, before, after):
     ("eval_script: ../outside.py", ValueError, "inside the project"),
     ("max_broker_workers: 4", ValueError, "must be 1"),
     ("unknown_setting: 1", ValueError, "unknown_setting"),
+    (f"eval_sha256: {'a' * 64}", EvaluatorTamperedError, "delete that line and run darwinia init"),
 ])
 def test_rejected_project_is_left_untouched(root, setting, error, message):
-    text = project_yaml + setting + "\n"
+    text = project_yaml.replace("eval_sha256: null", "# No digest yet") + setting + "\n"
     (root / "darwinia.yaml").write_text(text)
     (root.parent / "outside.py").write_text("pass")
     with pytest.raises(error, match=message):

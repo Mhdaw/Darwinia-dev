@@ -74,7 +74,7 @@ def test_sdk_seed_quarantine_and_history(project):
     ws = Workspace.init(project)
     seed = ws.archaeology.seed_legacy("solver.py")
     assert seed["valid"] and seed["generation"] == 0
-    with pytest.raises(ValueError, match="Genesis"):
+    with pytest.raises(ValueError, match="external parents"):
         ws.submit("solver.py", parent_ids=[seed["id"]])
     assert not ws.sample("island-genesis", "crossover", seed=1)
     assert ws.sample("island-legacy", "exploit", seed=1)[0]["id"] == seed["id"]
@@ -242,6 +242,7 @@ def test_seeds_set_the_baseline(project):
     # A better seed is a new baseline as well, not progress of the running search.
     (project / "solver.py").write_text("1")
     ws.archaeology.seed_legacy("solver.py")
+    assert ws.status()["islands"]["island-legacy"]["stagnation_anchor"] == 1
     submit(ws, 2)
     assert finished(ws)[-1] == (3, 1) and len(ws.archive.events(event_type="pareto_improved")) == 1
 

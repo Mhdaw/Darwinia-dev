@@ -120,7 +120,7 @@ All models use Pydantic v2 (`ConfigDict(extra="forbid")`).
 | :--- | :--- | :--- | :--- |
 | `project_name` | `str` | required | Project name |
 | `eval_script` | `str` | `"eval.py"` | Path to immutable cascade evaluator |
-| `eval_sha256` | `str` | auto-locked | SHA-256 of `eval.py` locked at `init` |
+| `eval_sha256` | `str` | auto-locked | SHA-256 of `eval.py` locked at `init`. Delete the line to lock another version in a new workspace. |
 | `objectives` | `list[ObjectiveSpec]` | required | Multi-objective Pareto dimensions |
 | `descriptors` | `list[DescriptorSpec]` | `[]` | MAP-Elites behavioral niche axes |
 | `stage_timeouts_s` | `dict[str, int]` | `{"smoke": 10, "proxy": 60, "full": 600}` | Per-stage hard timeouts |
@@ -194,7 +194,7 @@ It must print a single JSON object to stdout matching `EvalResult`:
 * `candidates`: All fields of `Candidate` (JSON columns for `metrics`, `descriptors`, `diagnostics`, `parent_ids`; indexed on `island`, `code_sha256`, `valid`, `generation`, `agent_id`).
 * `jobs`: Verification Broker queue (`job_id`, `candidate_id`, `target_stage`, `priority`, `status` in `queued|running|done|failed|cached`, `enqueued_at`, `started_at`, `finished_at`, `error`, `attempts`, and the submitter's interpreter in `python`).
 * `islands` stores per-island metadata (`island`, `quarantined` bool, `generation`, `stagnation_count`, nullable `stagnation_anchor`, `directed_weight`, `created_at`).
-* `worktrees` tracks isolated checkouts (`task_id`, `island`, `branch`, `path`, `agent_id`, `status` in `creating|active|submitted|withdrawn|failed|cancelled|archived|pruning|pruned`, `created_at`). Each reservation in `dispatches` may reference one checkout by `task_id`.
+* `worktrees` tracks isolated checkouts (`task_id`, `island`, `branch`, `path`, `agent_id`, `status` in `creating|active|submitted|withdrawn|failed|cancelled|archived|pruning|pruned`, `created_at`). Each reservation in `dispatches` may reference one checkout by `task_id`. Corrections and submissions without a reservation are stored there under their own candidate ID instead of the agent's.
 * `events`: Full structured `TelemetryEvent` log (also mirrored append-only to `.darwinia/telemetry.jsonl`).
 * `verified_facts`: Provenance-linked facts (`fact_id`, `statement`, `evidence_candidate_id`, `source_island`, `created_at`).
 
@@ -216,8 +216,8 @@ Prevents parallel subagent file/index collisions while sharing one central archi
 
 * `create(island, task_id, base_ref="HEAD", agent_id=None)`: Creates branch `darwinia/<island>/<task_id>` and worktree `.darwinia/worktrees/<task_id>` via `git worktree add`. Records entry in `worktrees` table + emits `worktree_created`.
 * `list(active_only=True)`: Lists active worktrees, owners, and branches.
-* `prune(task_id, delete_branch=False, force=False)` removes a clean submitted checkout through Git. Force permits dirty and unsubmitted managed worktrees. Both paths preserve archived blobs and validate checkout ownership.
-* `prune_stale(force=True)` removes terminal checkouts and returns counts and any per-task errors.
+* `prune(task_id, delete_branch=False, force=False)` removes a clean submitted checkout through Git once its agent owes no full submission. Force permits dirty and unsubmitted managed worktrees, submodules and nested repositories. Both paths preserve archived blobs, validate checkout ownership and wait for a creation of the same task.
+* `prune_stale(force=True)` removes terminal checkouts, skips busy ones, those with quick checks only and those of agents with an open batch, and returns counts and any per-task errors.
 * **Root Resolution**: Any `darwinia` CLI/SDK command invoked *inside* a worktree automatically resolves back to the primary repository's `.darwinia/archive.db` and `.darwinia/broker.lock` (via `git rev-parse --git-common-dir`). `init` therefore runs in the primary checkout only.
 
 ## 7. Queued Verification Broker (`src/darwinia/broker.py`)
@@ -227,7 +227,7 @@ Prevents parallel subagent file/index collisions while sharing one central archi
 3. **Priority Queue**: Ordered by `(priority ASC, enqueued_at ASC)` (`smoke=0`, `proxy=1`, `full=2`).
 4. **Cascade Execution**: Runs `smoke` → `proxy` → `full` sequentially with per-stage hard timeouts and early-kill on `valid=False`. Logs `stage_finished` telemetry events for every stage.
 5. **Locking**: `filelock.FileLock(".darwinia/broker.lock")` serializes worker execution across concurrent subagents and worktrees.
-6. **Interruption**: An evaluator and its helper processes end with their broker. The next worker moves an interrupted job to the end of the queue, and the job fails after three interrupted attempts.
+6. **Interruption**: An evaluator and its helper processes end with their broker. The next worker moves an interrupted job of any stage to the end of the queue, and the job fails after three interrupted attempts.
 7. **Interpreter**: A job runs with the Python interpreter of the process that submitted it.
 
 ## 8. Mycelium Sync Layer (`src/darwinia/mycelium.py`)

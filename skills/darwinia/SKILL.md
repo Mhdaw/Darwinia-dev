@@ -84,7 +84,7 @@ Give each subagent:
 
 1. Its **Role**, **Tier**, **Logical Agent ID**, **Island**, **Worktree Path**, and **Quarantine Rules**.
 2. Its **Scoped Inputs** (exact parent file path(s) from `darwinia sample`, `darwinia autopsy` or `darwinia mycelium bridge`, or `problem.md` + `verified_facts.md` only for unanchored roles). Archived files are read-only. Copy one with `install -m 644 <path> solver.py`, or a directory with `cp -R <path>/. . && chmod -R u+w .`, before editing.
-3. The **Submission Command**: instruct coding subagents to submit from inside their worktree via: `darwinia submit <path> --island <island> --track <directed|mathematical|crossover> --role <role> --tier <frontier|mid> --agent <agent_id> --parent <id> --hypothesis "<dense 1-sentence hypothesis>" --delta "<dense structural change>" --stage full` (The Verification Broker automatically resolves the shared root archive, queues, deduplicates, cascades `smoke` → `proxy` → `full`, and logs full telemetry.) The candidate must contain everything it needs. Submit a directory if it has several files. While its batch is open, an agent may check its work with `--stage smoke` and submit corrected versions. These stay in the same generation, and only a `--stage full` submission fills the reserved slot.
+3. The **Submission Command**: instruct coding subagents to submit from inside their worktree via: `darwinia submit <path> --island <island> --track <directed|mathematical|crossover> --role <role> --tier <frontier|mid> --agent <agent_id> --parent <id> --hypothesis "<dense 1-sentence hypothesis>" --delta "<dense structural change>" --stage full` (The Verification Broker automatically resolves the shared root archive, queues, deduplicates, cascades `smoke` → `proxy` → `full`, and logs full telemetry.) The candidate must contain everything it needs. Submit a directory if it has several files. If an evaluation can outlast the time limit of a shell command, run this command in the background with `--json` and write its output, which contains the result, to a file. While its batch is open, an agent may check its work with `--stage smoke` and submit corrected versions. These stay in the same generation, and only a `--stage full` submission fills the reserved slot.
 4. The **Mandatory Output Format**: every subagent must reply *only* with the matching Dense Scaffolding Card from Section 6.
 
 If a reserved agent stops **without a `--stage full` submission**, the Main Orchestrator must release its slot. Use the aborted agent's ID and the integer generation returned in Step 3. Check `pending_dispatches` in `darwinia status --compact --json` if needed.
@@ -93,15 +93,15 @@ If a reserved agent stops **without a `--stage full` submission**, the Main Orch
 darwinia log --type task_withdrawn --island <island> --role orchestrator --agent <aborted_agent> --payload '{"generation": <gen>}'
 ```
 
-The release also marks that agent's checkout for the next cleanup. If the agent has several open checkouts, add `"task_id": "<task_id>"` to the payload to name the abandoned one. A full submission that fails verification already counts as finished. Never withdraw that slot. A batch closes when every reserved agent has a terminal job or a withdrawal.
+The release also marks that agent's checkout for the next cleanup if only one can be meant. If the agent has several open checkouts or another reservation, add `"task_id": "<task_id>"` to the payload to name the abandoned one. Without it, the command marks none and prints a warning. A full submission that fails verification already counts as finished. Never withdraw that slot. A batch closes when every reserved agent has a terminal job or a withdrawal.
 
 ### Step 5: Collect Cards, Audit Elites & Clean Up
 
 * Read *only* the returned Dense Scaffolding Cards and `darwinia status --compact --json`.
 * If a new global best appears, dispatch an **Adversarial Auditor** before treating it as a trusted anchor.
-* Check `darwinia mycelium bridge island-legacy island-genesis --json`, which prints the ten pairs with the most gains; if a bridge pair surfaces, schedule a **Crossover Synthesizer** in the next generation with its `path_a` and `path_b` as inputs. Submit the child to a nonquarantined island. Genesis refuses external parents and code archived on another island.
-* Have **Maintenance / Ops** review `darwinia worktree list --json` and save any needed files before pruning. Use `darwinia worktree prune <task_id>` for a clean submitted checkout. For a research-only checkout with no submission, use `darwinia worktree prune <task_id> --force` once the task has stopped.
-* After releasing unused reservations, run `darwinia worktree prune-stale --force` to remove withdrawn research checkouts, failed or cancelled tasks and completed archived submissions in one pass. Check the JSON counts and errors. Both force commands discard uncommitted and ignored files. They preserve archived candidates and retain branches by default.
+* Check `darwinia mycelium bridge island-legacy island-genesis --json`, which prints the ten pairs with the most gains; if a bridge pair surfaces, schedule a **Crossover Synthesizer** in the next generation with its `path_a` and `path_b` as inputs. Submit the child to a nonquarantined island. Genesis refuses submissions with external parents or with code archived on another island.
+* Have **Maintenance / Ops** review `darwinia worktree list --json` and save any needed files before pruning. Use `darwinia worktree prune <task_id>` for a clean submitted checkout once its agent has finished. For a research-only checkout with no submission, use `darwinia worktree prune <task_id> --force` once the task has stopped.
+* After releasing unused reservations, run `darwinia worktree prune-stale --force` to remove withdrawn research checkouts, failed or cancelled tasks and completed full submissions in one pass. It keeps checkouts with quick checks only, and those of agents whose batch is still open. Check the JSON counts and errors. Both force commands discard uncommitted and ignored files, and commits that exist only in submodules or nested repositories. They preserve archived candidates and retain branches by default.
 
 ### Step 6: Synthesize & Clean Exit
 
@@ -112,12 +112,40 @@ The release also marks that agent's checkout for the next cleanup. If the agent 
 
 ## 5. Warm-Start Archaeology Mode (Bootstrapping Existing Projects)
 
-For a project with prior attempts, run this **one-time** protocol before starting Generation 1. If the project is not initialized yet, write `darwinia.yaml` and `eval.py`, run `darwinia init`, and commit `darwinia.yaml`, which now holds the evaluator digest. Never add `.darwinia/` to Git.
+For a project with prior attempts, run this **one-time** protocol before starting Generation 1. If the project is not initialized yet, write `darwinia.yaml` and `eval.py` to the contract below, run `darwinia init`, and commit `darwinia.yaml`, which now holds the evaluator digest, together with the notes that init created. Never add `.darwinia/` to Git.
 
 1. **Extract Domain Physics**: Dispatch a `Researcher` to scan prior notes/code and write `problem.md` + `verified_facts.md` containing *only* verified constraints, mathematical bounds, evaluator quirks, and hardware limits—stripped of specific heuristic implementations.
 2. **Select Diverse Gen-0 Elites**: Pick **3–5 structurally distinct** prior baselines (never 20 minor tweaks of one branch) and ingest each through the immutable evaluator: `darwinia archaeology seed <file> --island island-legacy --hypothesis "<core mechanism>"`
 3. **Catalog Unverified Dead Ends**: List discarded early ideas whose root cause was never profiled into `reinvestigate_queue.md` (for future `Forensic Investigator` dispatch—never treat them as proven impossibilities).
 4. **Open Quarantined Genesis**: Ensure `island-genesis` is initialized with `quarantined: true` so clean-slate Paradigm Breakers start immediately alongside `island-legacy` with full age/niche protection.
+
+### Evaluator Contract
+
+`darwinia.yaml` needs a project name and exactly one primary objective. Descriptors define the MAP-Elites niches. A descriptor of the kind `binned` also needs increasing `bins`.
+
+```yaml
+project_name: my_project
+objectives:
+  - {name: score, direction: maximize, primary: true}
+  - {name: runtime_ms, direction: minimize}
+descriptors:
+  - {name: paradigm, kind: categorical}
+stage_timeouts_s: {smoke: 10, proxy: 60, full: 600}
+min_improvement_pct: 0.5
+```
+
+The broker calls `eval.py --candidate PATH --stage smoke|proxy|full` from the project root. `PATH` is a private copy, called `candidate` plus the file's extension, or `source` for a directory. Load it from this path, because the submitted name is lost. The script runs with the Python interpreter that runs `darwinia`, so install Darwinia in the environment that has the packages of your candidates. The script exits with 0 and prints exactly one JSON object with these six fields and no others.
+
+```json
+{"stage": "smoke", "valid": true, "metrics": {"score": 0.91, "runtime_ms": 12.5},
+ "descriptors": {"paradigm": "greedy"}, "diagnostics": {"sub_scores": {"case_1": 0.88}},
+ "failure_reason": null}
+```
+
+* A valid result contains every objective and descriptor. For a broken candidate, print `"valid": false` with a `failure_reason`. `sub_scores` is optional and feeds the bridge between islands.
+* Remove the script's own folder from `sys.path`, change into the candidate's folder before loading it, and send its output to standard error. Otherwise the score can depend on files outside the snapshot, or a `print` spoils the result.
+* Use fixed seeds and instances. Let `smoke` finish in seconds, and let `full` decide. Only the bytes of `eval.py` are locked, so keep it self-contained or let it check the digests of the files it reads.
+* Run `eval.py` by hand on a baseline **for all three stages before `darwinia init`**, with the same interpreter. Init locks both files. A later correction needs a new workspace: copy the project without `.darwinia/`, delete the `eval_sha256` line from the copied `darwinia.yaml` and run `darwinia init` there.
 
 ## 6. Universal Dense Scaffolding Templates
 

@@ -53,7 +53,7 @@ jobs:
           # 3. Package complete Git bundle (full history & branches)
           # The checkout action keeps other branches as remote refs, which a clone of the bundle would drop.
           git fetch --update-head-ok origin '+refs/heads/*:refs/heads/*'
-          git bundle create sync_payload/git_bundle.bundle --branches --tags HEAD
+          git bundle create sync_payload/git_bundle.bundle --exclude='refs/remotes/*' --all
 
           # 4. Copy clean working directory files so Gemini/Agents can read the code directly
           mkdir -p sync_payload/files

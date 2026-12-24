@@ -28,7 +28,7 @@ def load_solver(path):
     if path.is_dir():
         path = path / "solver.py"
     os.chdir(path.parent)  # Files written by relative path disappear with the broker's copy.
-    spec = importlib.util.spec_from_file_location("candidate", path)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     sys.path.insert(0, str(path.parent))
@@ -54,7 +54,7 @@ def evaluate(path, stage):
             supplied = coords.copy()
             random.seed(seed)
             start = time.perf_counter_ns()
-            tour = module.solve(supplied)
+            tour = list(module.solve(supplied))  # A generator does its work only now.
             times.append((time.perf_counter_ns() - start) / 1e6)
             tour = [index(i) for i in tour]
             if sorted(tour) != list(range(size)):

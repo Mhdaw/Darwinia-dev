@@ -3,6 +3,7 @@
 import gzip
 import io
 import tarfile
+import warnings
 import zlib
 from collections import defaultdict
 from graphlib import TopologicalSorter
@@ -15,6 +16,10 @@ from pydantic import TypeAdapter
 
 from .models import Candidate, Digest, Identifier, IslandName, Name, Record
 from .selection import Evolution, build_grid, cell_key, compute_pareto_front
+
+
+# Far below the limit of the candidate model, so an import can never use up an island's generations.
+_max_generation = 10**8
 
 
 class _Fact(Record):
@@ -252,6 +257,8 @@ class Mycelium:
             if key not in records:
                 raise ValueError("Missing ancestor")
             c = records[key]
+            if c.generation > _max_generation:
+                raise ValueError(f"Generation {c.generation} leaves no room for later batches on its island")
             if (target_island or c.island) == "island-genesis":
                 if c.island != "island-genesis" or manifest.origins[key] != "island-genesis" or any(
                     records[p].island != "island-genesis" for p in c.parent_ids
@@ -284,8 +291,10 @@ class Mycelium:
             for digest, path in payloads.items():
                 self.archive.snapshot(path, digest)
         imported = facts = 0
-        jobs, changed = [], set()
+        jobs, changed, known = [], set(), []
         with self.archive.transaction() as db:
+            elsewhere = {row[0] for row in db.execute(
+                "SELECT code_sha256 FROM candidates WHERE island!='island-genesis'")}
             # Check conflicts before committing any new candidates or job requests.
             for fact in manifest.facts:
                 existing = db.execute(
@@ -309,6 +318,10 @@ class Mycelium:
                     if job:
                         if reverify and job["status"] in ("queued", "running"):
                             jobs.append(job["job_id"])  # An earlier merge was interrupted here.
+                        elif reverify and job["status"] == "failed" and local.stage_reached == "none":
+                            # It never got a result, for example because of too many interruptions.
+                            self.broker.reopen(db, job["job_id"], local)
+                            jobs.append(job["job_id"])
                         continue
                     if not reverify:
                         # Repair pending imports from peers that predate export filtering.
@@ -336,11 +349,16 @@ class Mycelium:
                 else:
                     self.archive.add_candidate(db, candidate, source_island=origin)
                     imported += 1
+                    if candidate.island == "island-genesis" and candidate.code_sha256 in elsewhere:
+                        known.append(candidate.id)
                 changed.add(candidate.island)
                 if reverify:
                     jobs.append(self.broker.enqueue(db, candidate, "full"))
             for island in changed:
                 self.evolution.rebase(db, island)
+        if known:
+            warnings.warn("Genesis received code that this archive already has on another island: "
+                          + ", ".join(known), stacklevel=2)
         for job_id in jobs:  # Other agents may keep the queue busy long after these.
             self.broker.run_worker(until_job_id=job_id)
 

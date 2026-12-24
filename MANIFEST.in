@@ -1,5 +1,5 @@
 include AGENT_BUILD_BRIEF.md BLUEPRINT.md IMPLEMENTATION_PLAN.md
-graft examples
+include examples/toy_tsp/*.py examples/toy_tsp/darwinia.yaml examples/toy_tsp/problem.md
 graft skills
 graft tests
 global-exclude __pycache__ *.py[cod] .DS_Store

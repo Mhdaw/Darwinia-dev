@@ -3,12 +3,21 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
 from darwinia import Workspace
+
+# Git sets variables for its hooks that would lead these tests to the developer's own repository.
+for variable in [name for name in os.environ if name.startswith("GIT_")]:
+    del os.environ[variable]
+# Personal settings, such as commit signing, and translated messages would change the results as well.
+os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", LANGUAGE="en")
+# Test the command that belongs to this interpreter.
+os.environ["PATH"] = os.pathsep.join([os.path.dirname(sys.executable), os.environ["PATH"]])
 
 example_folder = Path(__file__).resolve().parents[1] / "examples" / "toy_tsp"
 randomized_solver = """import random
@@ -66,9 +75,12 @@ def wait_until(condition, timeout=10):
 def process_ended(pid):
     try:
         os.kill(pid, 0)
+        # In a container without an init process, an ended orphan stays visible as a zombie.
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z"
     except ProcessLookupError:
         return True
-    return False
+    except FileNotFoundError:
+        return False
 
 
 def make_project(root):

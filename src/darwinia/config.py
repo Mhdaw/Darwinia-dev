@@ -80,7 +80,9 @@ def verify_evaluator(root: Path, config: ProjectConfig) -> Path:
     if not path.is_relative_to(root.resolve()) or not path.is_file():
         raise EvaluatorTamperedError("Evaluator is missing or outside the project")
     if not config.eval_sha256 or sha256_file(path) != config.eval_sha256:
-        raise EvaluatorTamperedError("Evaluator SHA-256 mismatch")
+        raise EvaluatorTamperedError(
+            f"Evaluator SHA-256 mismatch. Restore the {config.eval_script} that this workspace was initialized "
+            "with. A new version needs a new workspace.")
     return path
 
 
@@ -94,6 +96,10 @@ def check_inputs(root: Path, config: ProjectConfig) -> Path:
         raise FileNotFoundError(f"Evaluator not found: {path}")
     if config.max_broker_workers != 1:
         raise ValueError("max_broker_workers must be 1. Darwinia runs one evaluator at a time.")
+    if config.eval_sha256 and sha256_file(path) != config.eval_sha256:
+        raise EvaluatorTamperedError(
+            "Evaluator SHA-256 mismatch. The eval_sha256 line in darwinia.yaml belongs to another "
+            f"{config.eval_script}. To lock the current one, delete that line and run darwinia init again.")
     return path
 
 

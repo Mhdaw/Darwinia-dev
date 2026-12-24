@@ -1,6 +1,9 @@
+import errno
 import json
+import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -25,7 +28,8 @@ def test_reopen_and_deduplicate(tmp_path):
             archive.add_candidate(db, candidate)
         ids.append(candidate.id)
     source.write_text("edited")
-    assert archive.blob_path(candidate.code_sha256).read_text() == "answer = 42"
+    stored = archive.blob_path(candidate.code_sha256)
+    assert stored.read_text() == "answer = 42" and not stored.stat().st_mode & 0o222
     assert len(list((archive.state / "blobs").iterdir())) == 1
     assert [c.id for c in archive.candidates()] == ids
     with archive.read() as db:
@@ -99,7 +103,7 @@ def test_reinitialization_never_relocks_tampered_evaluator(tmp_path):
     locked = lock_config(tmp_path)
     assert locked.eval_sha256 and lock_config(tmp_path) == locked
     path.write_text("raise Exception")
-    with pytest.raises(EvaluatorTamperedError):
+    with pytest.raises(EvaluatorTamperedError, match="Restore the eval.py"):
         lock_config(tmp_path)
     yaml.write_text(yaml.read_text().replace(locked.eval_sha256, "null"))
     with pytest.raises(EvaluatorTamperedError):
@@ -184,6 +188,63 @@ def test_snapshot_replaces_a_copy_that_was_changed_on_disk(tmp_path):
     assert archive.blob_path(digest).read_text() == "answer = 42"
     kept, = archive.state.glob("damaged-*")
     assert (kept / "candidate.py").read_text() == "answer = 0"
+
+
+def test_failed_repair_leaves_the_stored_copy_in_place(tmp_path, monkeypatch):
+    archive = Archive(tmp_path)
+    source = tmp_path / "solver.py"
+    source.write_text("answer = 42")
+    stored = archive.blob_path(archive.snapshot(source))
+    stored.chmod(0o644)
+    stored.write_text("answer = 0")
+
+    def full(*args):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(archive, "_copy", full)
+    with pytest.raises(OSError, match="No space left"):
+        archive.snapshot(source)
+    assert stored.read_text() == "answer = 0" and not list(archive.state.glob("damaged-*"))
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_archived_path_can_be_used_and_submitted_again(tmp_path, directory):
+    archive = Archive(tmp_path)
+    source = tmp_path / "solver.py"
+    if directory:
+        source = tmp_path / "solver"
+        source.mkdir()
+    (source / "main.py" if directory else source).write_text("answer = 42")
+    digest = archive.snapshot(source)
+    stored = archive.blob_path(digest)
+    # Traces of agents that profiled, compiled or ran the stored code in place.
+    for name in ("candidate.prof", "candidate"):
+        stored.with_name(name).write_text("generated")
+    if directory:
+        (stored / "__pycache__").mkdir()
+        (stored / "__pycache__/main.pyc.123").symlink_to("vanished")
+    assert archive.blob_path(digest) == stored
+    for path in (stored, source):
+        assert archive.snapshot(path) == digest
+    (tmp_path / "copy").mkdir()
+    copy = archive.checkout(digest, tmp_path / "copy")
+    assert archive.digest(copy) == digest and stored.exists()
+    assert not list(archive.state.glob("damaged-*"))
+
+
+@pytest.mark.skipif(not hasattr(os, "chflags"), reason="Only macOS and BSD can lock a file this way")
+def test_locked_files_do_not_stay_locked(tmp_path):
+    archive = Archive(tmp_path)
+    library = tmp_path / "solver/lib"
+    library.mkdir(parents=True)
+    (library / "part.py").write_text("answer = 42")
+    os.chflags(library, stat.UF_IMMUTABLE)
+    try:
+        digest = archive.snapshot(library.parent)
+    finally:
+        os.chflags(library, 0)
+    copy = archive.checkout(digest, tmp_path / "copy")
+    (copy / "lib/result.txt").write_text("The evaluator owns its copy")
 
 
 @pytest.mark.parametrize("directory", [False, True])

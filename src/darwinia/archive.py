@@ -90,6 +90,12 @@ def _event(row):
     return {**dict(row), "payload": json.loads(row["payload"])}
 
 
+def _content(path, skip):
+    """List the entries of a directory candidate in a stable order."""
+    return [entry for entry in sorted(path.rglob("*"))
+            if set(skip).isdisjoint(entry.relative_to(path).parts)]
+
+
 def columns(db, table):
     return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
 
@@ -138,11 +144,13 @@ class Archive:
     @staticmethod
     def bind_worktree(db, island, agent_id):
         """Pair a reservation with its checkout in either creation order."""
+        # Nothing was submitted from an active checkout, so only an open reservation can hold it.
         db.execute(
             """UPDATE dispatches SET task_id=(
                  SELECT task_id FROM worktrees w
                  WHERE island=? AND COALESCE(agent_id,task_id)=? AND status='active'
-                   AND NOT EXISTS (SELECT 1 FROM dispatches d WHERE d.task_id=w.task_id)
+                   AND NOT EXISTS (SELECT 1 FROM dispatches d WHERE d.task_id=w.task_id
+                                   AND d.candidate_id IS NULL AND d.withdrawn=0)
                  ORDER BY w.rowid LIMIT 1
                ) WHERE rowid=(
                  SELECT rowid FROM dispatches WHERE island=? AND agent_id=?
@@ -156,15 +164,17 @@ class Archive:
     def _recover_worktree_links(cls, db):
         # Older archives recorded withdrawals only on dispatches. A withdrawn
         # checkout may be deleted later, so link one only when no other
-        # checkout of the same agent existed at the time.
+        # checkout of the same agent existed at the time, and when the agent
+        # has no open reservation that it could be needed for.
         for island, agent, ts, payload in db.execute(
             "SELECT island,agent_id,ts,payload FROM events WHERE event_type='task_withdrawn' ORDER BY rowid"
         ).fetchall():
             checkouts = db.execute(
                 """SELECT task_id FROM worktrees w WHERE island=? AND COALESCE(agent_id,task_id)=?
                    AND created_at<=? AND status='active'
-                   AND NOT EXISTS (SELECT 1 FROM dispatches d WHERE d.task_id=w.task_id)""",
-                (island, agent, ts),
+                   AND NOT EXISTS (SELECT 1 FROM dispatches d WHERE d.task_id=w.task_id OR
+                     d.island=w.island AND d.agent_id=? AND d.candidate_id IS NULL AND d.withdrawn=0)""",
+                (island, agent, ts, agent),
             ).fetchall()
             if len(checkouts) == 1 and db.execute(
                 """UPDATE dispatches SET task_id=? WHERE island=? AND agent_id=?
@@ -188,10 +198,19 @@ class Archive:
     def transaction(self, timeout=30):
         if self.readonly:
             raise RuntimeError("Read-only archive")
-        with closing(sqlite3.connect(self.db_path, timeout=timeout)) as db, db:
+        deadline = time.monotonic() + timeout
+        with closing(sqlite3.connect(self.db_path, timeout=0.2)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
-            db.execute("BEGIN IMMEDIATE")
+            while True:  # A signal handler cannot run while SQLite itself waits for the lock.
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    break
+                except sqlite3.OperationalError as error:
+                    if error.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                        raise
+            # Without WAL, such as on some network drives, the commit still has to wait for readers.
+            db.execute(f"PRAGMA busy_timeout={round(timeout * 1000)}")
             yield db
         # A failed mirror append leaves the durable SQLite event available for replay.
         self.flush_events()
@@ -354,9 +373,7 @@ class Archive:
         if not path.is_dir():
             raise FileNotFoundError(f"No such file or directory: {path}")
         digest = hashlib.sha256(b"darwinia-directory-v1\0")
-        for entry in sorted(path.rglob("*")):
-            if not set(skip).isdisjoint(entry.relative_to(path).parts):
-                continue
+        for entry in _content(path, skip):
             if entry.is_symlink() or not (entry.is_file() or entry.is_dir()):
                 raise ValueError(f"Unsupported candidate entry {entry}")
             name = entry.relative_to(path).as_posix().encode()
@@ -364,8 +381,13 @@ class Archive:
             digest.update(b"D" if entry.is_dir() else b"F" + bytes.fromhex(sha256_file(entry)))
         return digest.hexdigest()
 
+    @classmethod
+    def _matches(cls, path, sha):
+        """Compare content with its address. Only older snapshots count generated entries."""
+        return any(cls.digest(path, skip) == sha for skip in (_generated, ()))
+
     @staticmethod
-    def blob_content(directory: Path) -> Path:
+    def blob_content(directory: Path, sha=None) -> Path:
         """Resolve the single payload in an archive or a staged Mycelium blob."""
         entries = [
             path for path in directory.iterdir()
@@ -376,6 +398,9 @@ class Archive:
         ]
         if not entries:
             raise FileNotFoundError(directory)
+        if sha and len(entries) > 1:
+            # Profiling or compiling the stored code in place leaves other files beside it.
+            entries = [path for path in entries if Archive._matches(path, sha)]
         if len(entries) != 1:
             raise ValueError(f"Ambiguous candidate blob: {directory}")
         return entries[0]
@@ -383,14 +408,14 @@ class Archive:
     def blob_path(self, sha):
         if not re.fullmatch("[a-f0-9]{64}", sha):
             raise ValueError("Invalid snapshot digest")
-        return self.blob_content(self.state / "blobs" / sha)
+        return self.blob_content(self.state / "blobs" / sha, sha)
 
     def checkout(self, sha, directory: Path) -> Path:
         """Copy a verified snapshot into a scratch directory as ordinary writable files."""
         source = self.blob_path(sha)
-        # Older snapshots can include generated entries in their address. In any other snapshot
-        # these appeared later, because somebody ran the stored code in place.
-        skip = () if self.digest(source) == sha else _generated
+        # Only older snapshots can include generated entries in their address. In any other one
+        # these appear later, and may still be changing, because somebody runs the stored code in place.
+        skip = _generated if self.digest(source, _generated) == sha else ()
         target = directory / source.name
         self._copy(source, target, skip)
         if self.digest(target) != sha:
@@ -405,12 +430,18 @@ class Archive:
             shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns(*skip))
         else:
             shutil.copy(source, target)
+        if hasattr(os, "chflags"):
+            # macOS also copies the lock that Finder can set, which would refuse every later change.
+            for path in (target, *target.rglob("*")):
+                flags = path.lstat().st_flags
+                if flags & (stat.UF_IMMUTABLE | stat.UF_APPEND) and not path.is_symlink():
+                    os.chflags(path, flags & ~(stat.UF_IMMUTABLE | stat.UF_APPEND))
 
     def _intact(self, sha):
         """Return the stored snapshot, or None if it no longer matches its address."""
         with suppress(OSError, ValueError):
             stored = self.blob_path(sha)
-            if sha in (self.digest(stored), self.digest(stored, _generated)):
+            if self._matches(stored, sha):
                 return stored
 
     def snapshot(self, path, sha=None):
@@ -426,9 +457,6 @@ class Archive:
         with FileLock(str(self.state / "blobs.lock")):
             stored = self._intact(sha) if dest.exists() else None
             if stored is None:
-                if dest.exists():
-                    # These bytes match the address, so they can replace a copy that was changed on disk.
-                    dest.rename(self.state / f"damaged-{sha}-{time.time_ns()}")
                 with tempfile.TemporaryDirectory(dir=self.state) as tmp:
                     stage = Path(tmp) / "blob"
                     stage.mkdir()
@@ -436,8 +464,14 @@ class Archive:
                     self._copy(path, target, skip)
                     if self.digest(target) != sha:
                         raise RuntimeError("Candidate changed during snapshot")
+                    damaged = self.state / f"damaged-{sha}-{time.time_ns()}"
+                    with suppress(FileNotFoundError):
+                        # The verified copy replaces one that was changed on disk. The path can lie inside it.
+                        dest.rename(damaged)
                     stage.rename(dest)
                 stored = dest / target.name
+                if damaged.exists():
+                    warnings.warn(f"Repaired an archived candidate. Its changed copy is now {damaged}", stacklevel=2)
             elif path.is_file() and stored.suffix != path.suffix:
                 # The cache is keyed by content. Never route identical bytes to a different loader.
                 message = f"Identical content already archived with suffix {stored.suffix!r}"
@@ -446,11 +480,11 @@ class Archive:
                 # A teammate's bundle must stay usable, and its scores do not depend on the local name.
                 warnings.warn(f"{message}, not {path.suffix!r}: {sha}", stacklevel=2)
             # Bytes identify a candidate. Its files stay executable if any submission of them was.
-            for file in (stored, *stored.rglob("*")):
-                twin = path / file.relative_to(stored)
-                if file.is_file() and twin.is_file():
-                    executable = (file.stat().st_mode | twin.stat().st_mode) & stat.S_IXUSR
-                    mode = 0o555 if executable else 0o444
+            for file in (stored, *_content(stored, _generated)):
+                if file.is_file():
+                    twin = path / file.relative_to(stored)
+                    modes = file.stat().st_mode | (twin.stat().st_mode if twin.is_file() else 0)
+                    mode = 0o555 if modes & stat.S_IXUSR else 0o444
                     if stat.S_IMODE(file.stat().st_mode) != mode:
                         with suppress(PermissionError):  # Another user of the workspace may own it.
                             file.chmod(mode)

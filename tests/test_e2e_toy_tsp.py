@@ -124,6 +124,34 @@ def test_candidate_output_and_files_stay_out_of_the_result(judge, tmp_path):
     assert not (tmp_path / "tsp/notes.txt").exists()
 
 
+def test_lazy_solver_is_timed_until_it_has_finished(judge):
+    result = judge("""
+import time
+def solve(coords):
+    for city in range(len(coords)):
+        time.sleep(0.002)
+        yield city
+""")
+    assert result["valid"] and result["metrics"]["runtime_ms"] > 10
+
+
+def test_directory_candidate_runs_under_its_own_module_name(tmp_path):
+    (tmp_path / "candidate.py").write_text("def order(coords):\n    return list(range(len(coords)))\n")
+    (tmp_path / "solver.py").write_text("""
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
+import candidate
+def solve(coords):
+    with ProcessPoolExecutor(1, get_context("spawn")) as pool:
+        return pool.submit(route, coords).result(timeout=20)
+def route(coords):
+    return candidate.order(coords)
+""")
+    output = subprocess.check_output(
+        [sys.executable, example_folder / "eval.py", "--candidate", tmp_path, "--stage", "smoke"], text=True)
+    assert json.loads(output)["failure_reason"] is None
+
+
 def test_unseeded_candidate_is_still_reproducible(judge):
     code = ("import random\ndef solve(coords):\n    order = list(range(len(coords)))\n"
             "    random.shuffle(order)\n    return order\n")

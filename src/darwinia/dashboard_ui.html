@@ -266,13 +266,16 @@ function verdict(c){
   if(!c.failure_reason&&c.stage_reached==='none')return 'Pending';
   return '<span class="bad">Failed</span>';
 }
-const eventFilters=['island','agent','role','type'];
+const eventFields={island:'island',agent:'agent_id',role:'role',type:'event_type'},eventFilters=Object.keys(eventFields);
 function eventPath(){
   const chosen=eventFilters.map(k=>[k,$(k+'Filter').value]).filter(([,value])=>value);
   return 'events?'+new URLSearchParams([['limit',200],...chosen]);
 }
 function feed(){
-  draw('feed',table(['Time','Event','Island','Agent','Candidate','Details'],events.toReversed().map(e=>{
+  // The server applies the filters. Repeat them here for the time when it cannot be reached.
+  const chosen=eventFilters.map(k=>[eventFields[k],$(k+'Filter').value]).filter(([,value])=>value);
+  const shown=events.filter(e=>chosen.every(([field,value])=>e[field]===value));
+  draw('feed',table(['Time','Event','Island','Agent','Candidate','Details'],shown.reverse().map(e=>{
     const p=e.payload,summary=text(p.failure_reason||[p.stage,p.status,p.generation!=null?'Gen '+p.generation:'',p.task_id].filter(Boolean).join(' · ')||p);
     return '<tr'+clickable(e.candidate_id)+'><td><time>'+esc(new Date(e.ts).toLocaleTimeString())+'</time></td><td class="'+(p.failure_reason||e.event_type==='job_failed'?'bad':e.event_type==='pareto_improved'?'good':'')+'">'+title(e.event_type)+'</td><td>'+islandName(e.island||'—')+'</td><td>'+esc(e.agent_id||'—')+'</td><td><code>'+short(e.candidate_id)+'</code></td><td class="muted small" style="overflow-wrap:anywhere;max-width:400px">'+esc(summary.slice(0,125))+'</td></tr>';
   })));
@@ -300,7 +303,7 @@ for(const k of eventFilters)$(k+'Filter').onchange=async()=>{
   try{
     const rows=await get(path);
     if(path===eventPath()){events=rows;feed()}
-  }catch(error){seen=null;console.error(error)}
+  }catch(error){seen=null;feed();console.error(error)}
 };
 $('toggle').onclick=()=>{
   paused=!paused;$('toggle').textContent=paused?'Resume':'Pause';
@@ -318,6 +321,7 @@ async function refresh(){
   try{
     // Every change records an event. Without a new one, only the queue can look different.
     const latest=await get('latest'),path=eventPath();
+    if(paused)return;
     if(!overview||latest.event_id!==seen){
       const [o,c,a,m,e]=await Promise.all(['overview','candidates','agents','map_elites',path].map(get));
       if(paused)return;

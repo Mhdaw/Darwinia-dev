@@ -129,6 +129,22 @@ def open_batches(db, island):
     ).fetchall())
 
 
+def open_generations(db, island):
+    """List the generations that have not closed yet, oldest first, and say which are complete.
+
+    A complete one accepts no more submissions, even if it has to wait for an earlier one to close.
+    """
+    return db.execute(
+        """SELECT g.generation, MAX(j.target_stage='full') AS has_full,
+                  MAX(d.agent_id IS NOT d.candidate_id) AS reserved,
+                  COUNT(DISTINCT CASE WHEN d.withdrawn=1 OR j.status IN ('done','failed','cached')
+                                 THEN d.agent_id END) >= g.expected AS complete
+           FROM generations g LEFT JOIN dispatches d ON d.island=g.island AND d.generation=g.generation
+           LEFT JOIN jobs j ON j.candidate_id=d.candidate_id
+           WHERE g.island=? AND g.closed=0 GROUP BY g.generation ORDER BY g.generation""", (island,)
+    ).fetchall()
+
+
 def distinct(candidates, key=lambda c: c.code_sha256):
     """Keep the first candidate for each key, so repeats never crowd out alternatives."""
     first = {}
@@ -259,35 +275,50 @@ class Evolution:
 
     @staticmethod
     def _reservation(db, island, agent_id, task_id):
-        """Find the free slot or the open batch that a submission belongs to."""
+        """Find the free slot or the open batch that a submission belongs to.
+
+        Everything from one checkout belongs to its own batch for as long as this batch is open. After that,
+        it fills any reservation of its agent, because no batch can close before all its slots are filled.
+        Only a reservation that another checkout holds is left alone, once this one has delivered.
+        """
+        batches = {g["generation"] for g in open_generations(db, island) if g["reserved"] and not g["complete"]}
         rows = db.execute(
-            "SELECT generation,agent_id,candidate_id,task_id,expected FROM dispatches "
+            "SELECT generation,agent_id,candidate_id,task_id FROM dispatches "
             "JOIN generations USING(island,generation) "
             "WHERE island=? AND closed=0 AND withdrawn=0 ORDER BY generation", (island,)
         ).fetchall()
         free = [r for r in rows if r["agent_id"] == agent_id and r["candidate_id"] is None]
-        # A single-task generation has no other members, so its next submission starts a new one.
-        joined = [r for r in rows if r["candidate_id"] is not None and r["expected"] > 1]
-        if task_id and db.execute("SELECT 1 FROM dispatches WHERE task_id=?", (task_id,)).fetchone():
-            # A checkout uses its own reservation and batch, never a slot held by another checkout.
-            choices = [*(r for r in free if r["task_id"] == task_id),
-                       *(r for r in reversed(joined) if r["task_id"] == task_id),
-                       *(r for r in free if r["task_id"] is None)]
-        else:
-            choices = [*sorted(free, key=lambda r: r["task_id"] is not None),
-                       *(r for r in reversed(joined) if r["agent_id"] == agent_id)]
+        joined = [r for r in reversed(rows) if r["candidate_id"] is not None and r["generation"] in batches]
+        delivered = db.execute("SELECT MAX(generation) FROM dispatches WHERE island=? AND task_id=? "
+                               "AND candidate_id IS NOT NULL", (island, task_id)).fetchone()[0] or 0
+        # Pairing follows the order of creation. So an unused checkout that is older than this one, and
+        # still holds a later reservation, is a leftover. Any other open checkout is in use.
+        others = dict(db.execute(
+            "SELECT task_id,status='active' AND rowid<(SELECT rowid FROM worktrees WHERE task_id=?) "
+            "FROM worktrees WHERE status IN ('active','submitted')", (task_id,)).fetchall())
+        choices = [*(r for r in (*free, *joined) if task_id and r["task_id"] == task_id),
+                   *(r for r in free if r["task_id"] not in others
+                     or others[r["task_id"]] and r["generation"] > delivered),
+                   *(r for r in free if not delivered),
+                   *(r for r in joined if r["agent_id"] == agent_id)]
         return choices[0] if choices else None
 
     def assign(self, db, island, agent_id, candidate_id, task_id=None, stage="full"):
         """Count a submission in its agent's open batch, or as a generation of its own."""
         slot = self._reservation(db, island, agent_id, task_id)
         if slot is not None and stage != "full":
-            return slot["generation"]  # A quick check leaves the reservation open for the full request.
+            # A quick check leaves the reservation open for the full request, and shows which checkout is in use.
+            if task_id and slot["candidate_id"] is None:
+                db.execute("UPDATE dispatches SET task_id=? WHERE island=? AND generation=? AND agent_id=?",
+                           (task_id, island, slot["generation"], agent_id))
+            return slot["generation"]
         if slot is None or slot["candidate_id"] is None:
-            generation = slot["generation"] if slot else self.dispatch(db, island, [agent_id])
+            # Only reservations use the agent's name, because later submissions of the agent can join them.
+            owner = agent_id if slot else candidate_id
+            generation = slot["generation"] if slot else self.dispatch(db, island, [owner])
             db.execute("UPDATE dispatches SET candidate_id=?,task_id=COALESCE(?,task_id) "
                        "WHERE island=? AND generation=? AND agent_id=?",
-                       (candidate_id, task_id, island, generation, agent_id))
+                       (candidate_id, task_id, island, generation, owner))
             return generation
         # Another attempt at the same task joins its batch as an extra slot under the candidate's own ID.
         generation = slot["generation"]
@@ -301,30 +332,45 @@ class Evolution:
         """Release one unused reservation, and mark its checkout for removal."""
         if type(generation) is not int or generation < 1:
             raise ValueError("Withdrawal requires a positive integer generation")
-        changed = db.execute(
-            "UPDATE dispatches SET withdrawn=1 WHERE island=? AND generation=? AND agent_id=? "
-            "AND candidate_id IS NULL AND withdrawn=0",
-            (island, generation, agent_id),
-        )
-        if changed.rowcount != 1:
+        key = (island, generation, agent_id)
+        slot = db.execute("SELECT task_id FROM dispatches WHERE island=? AND generation=? AND agent_id=? "
+                          "AND candidate_id IS NULL AND withdrawn=0", key).fetchone()
+        if slot is None:
             raise ValueError("No unsubmitted slot for this island, generation and agent")
-        checkouts = [row[0] for row in db.execute(
-            """SELECT task_id FROM worktrees w WHERE status='active' AND island=? AND COALESCE(agent_id,task_id)=?
-               AND NOT EXISTS (SELECT 1 FROM dispatches d WHERE d.task_id=w.task_id
-                               AND NOT (d.generation=? AND d.agent_id=?)) ORDER BY rowid""",
-            (island, agent_id, generation, agent_id),
-        )]
-        if task_id is not None:
-            if task_id not in checkouts:
-                raise ValueError(f"No unused checkout {task_id!r} for this island and agent")
-            checkouts = [task_id]
-        if len(checkouts) == 1:
-            db.execute("UPDATE worktrees SET status=? WHERE task_id=?", (status, checkouts[0]))
-        elif checkouts:
-            # A marked checkout loses its uncommitted files in the next sweep, so never guess.
-            warnings.warn(f"{agent_id} has several open checkouts ({', '.join(checkouts)}), so none was marked "
-                          "for removal. Prune the abandoned one by its task ID.", stacklevel=2)
+        db.execute("UPDATE dispatches SET withdrawn=1 WHERE island=? AND generation=? AND agent_id=?", key)
+        abandoned = self._abandoned(db, island, agent_id, slot["task_id"], task_id)
+        if abandoned is not None:
+            db.execute("UPDATE worktrees SET status=? WHERE task_id=?", (status, abandoned))
+        # A checkout that was kept can serve another reservation of the agent.
+        self.archive.bind_worktree(db, island, agent_id)
         self._close_ready(db, island)
+
+    @staticmethod
+    def _abandoned(db, island, agent_id, own, named):
+        """Choose the checkout to mark. It loses its uncommitted files in the next sweep, so never guess."""
+        trees = dict(db.execute(
+            """SELECT task_id,status FROM worktrees WHERE island=? AND status IN ('active','submitted')
+               AND (task_id=? OR COALESCE(agent_id,task_id)=?) ORDER BY rowid""", (island, own, agent_id),
+        ).fetchall())
+        if named is not None:
+            if named not in trees:
+                raise ValueError(f"No open checkout {named!r} for this island and agent")
+            # The name counts more than a pairing that only follows from the order of creation.
+            db.execute("UPDATE dispatches SET task_id=NULL WHERE task_id=? AND candidate_id IS NULL "
+                       "AND withdrawn=0", (named,))
+            return named
+        if trees.get(own) == "submitted":
+            return None  # A quick check came from it, so the sweep knows that it belongs to this slot.
+        unused = [task for task, status in trees.items() if status == "active"]
+        reserved = db.execute("SELECT 1 FROM dispatches WHERE island=? AND agent_id=? AND candidate_id IS NULL "
+                              "AND withdrawn=0", (island, agent_id)).fetchone()
+        if len(unused) == 1 and not reserved:
+            return unused[0]
+        if unused:
+            reason = "still has another reservation" if reserved else "has several open checkouts"
+            warnings.warn(f"{agent_id} {reason}, so no checkout was marked for removal. "
+                          f"If one of them is abandoned, prune it by its task ID: {', '.join(unused)}", stacklevel=2)
+        return None
 
     def finish(self, db, candidate):
         """Called inside the broker's terminal transaction, including cache hits."""
@@ -358,21 +404,12 @@ class Evolution:
         front = None
         batches = defaultdict(list)
         waiting = open_batches(db, island)
-        for generation, expected in db.execute(
-            "SELECT generation,expected FROM generations WHERE island=? AND closed=0 ORDER BY generation",
-            (island,),
-        ).fetchall():
-            ready, has_full = db.execute(
-                "SELECT COUNT(DISTINCT d.agent_id), MAX(j.target_stage='full') "
-                "FROM dispatches d LEFT JOIN jobs j ON d.candidate_id=j.candidate_id "
-                "WHERE d.island=? AND d.generation=? "
-                "AND (d.withdrawn=1 OR j.status IN ('done','failed','cached'))",
-                (island, generation),
-            ).fetchone()
-            if ready < expected:
+        for batch in open_generations(db, island):
+            if not batch["complete"]:
                 break
+            generation = batch["generation"]
             db.execute("UPDATE generations SET closed=1 WHERE island=? AND generation=?", (island, generation))
-            if not has_full:  # A fully withdrawn batch or only smoke/proxy requests.
+            if not batch["has_full"]:  # A fully withdrawn batch or only smoke/proxy requests.
                 continue
             if front is None:
                 # Imports keep their peer's generation number, so only the dispatch log says whose
@@ -389,8 +426,7 @@ class Evolution:
                 anchor = initial_anchor(front, self.config)
             previous = {_scores(c, self.config.objectives) for c in front}
             front = compute_pareto_front([*front, *batches[generation]], self.config.objectives)
-            gains = [c for c in front if waiting.get(c.id) == generation
-                     and _scores(c, self.config.objectives) not in previous]
+            gains = [c for c in front if _scores(c, self.config.objectives) not in previous]
             # The front is primary-first. Only a completed generation can
             # advance the anchor. All Pareto gains still get their own events.
             improved = bool(gains) and (
