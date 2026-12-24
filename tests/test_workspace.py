@@ -210,3 +210,164 @@ def test_foreign_facts_reach_new_genesis_only_as_evidence(tmp_path):
     assert "The tour closes at the initial city." in text and "Manually verified" in text
     assert "seed_legacy.py" not in text and "island-legacy" not in text
     assert facts.read_text() == "Manually verified domain constraints"
+
+
+def submit(ws, score, **options):
+    path = ws.root / "solver.py"
+    path.write_text(str(score))
+    return ws.submit(path, **{"island": "island-legacy", **options})
+
+
+def dispatch(ws, *agents, island="island-legacy"):
+    return ws.log_event("task_dispatched", "ops", "lead", {"agents": list(agents)}, island)["payload"]["generation"]
+
+
+def finished(ws):
+    return [(e["payload"]["generation"], e["payload"]["stagnation_count"])
+            for e in ws.archive.events(event_type="generation_finished")]
+
+
+def test_seeds_set_the_baseline(project):
+    with (project / "darwinia.yaml").open("a") as file:
+        file.write("min_improvement_pct: 0.5\n")
+    ws = Workspace.init(project)
+    for score, anchor in ((5, 5), (3, 3), (4, 3)):
+        (project / "solver.py").write_text(str(score))
+        ws.archaeology.seed_legacy("solver.py")
+        assert ws.status()["islands"]["island-legacy"]["stagnation_anchor"] == anchor
+    submit(ws, 3.5)
+    submit(ws, 2.9)
+    assert finished(ws) == [(1, 1), (2, 0)]
+    assert ws.status()["islands"]["island-legacy"]["stagnation_anchor"] == 2.9
+    # A better seed is a new baseline as well, not progress of the running search.
+    (project / "solver.py").write_text("1")
+    ws.archaeology.seed_legacy("solver.py")
+    submit(ws, 2)
+    assert finished(ws)[-1] == (3, 1) and len(ws.archive.events(event_type="pareto_improved")) == 1
+
+
+def test_late_seed_keeps_accumulated_small_gains(project):
+    with (project / "darwinia.yaml").open("a") as file:
+        file.write("min_improvement_pct: 0.5\n")
+    ws = Workspace.init(project)
+
+    def seed(score):
+        (project / "solver.py").write_text(str(score))
+        ws.archaeology.seed_legacy("solver.py")
+        return ws.status()["islands"]["island-legacy"]["stagnation_anchor"]
+
+    assert seed(100) == 100
+    submit(ws, 99.8)
+    assert seed(120) == 100  # Still the reference for the gain of 0.2% so far.
+    submit(ws, 99.4)
+    assert finished(ws) == [(1, 1), (2, 0)]
+
+
+def test_generations_count_in_dispatch_order(project):
+    ws = Workspace.init(project)
+    assert [dispatch(ws, "a"), dispatch(ws, "b")] == [1, 2]
+    assert submit(ws, 5, agent_id="b")["generation"] == 2
+    assert finished(ws) == []
+    # Worse than the result that arrived first, but a gain at the time of its own batch.
+    assert submit(ws, 7, agent_id="a")["generation"] == 1
+    assert finished(ws) == [(1, 0), (2, 0)]
+    assert ws.status()["islands"]["island-legacy"]["stagnation_anchor"] == 5
+
+
+def test_oldest_reservation_is_filled_first(project):
+    ws = Workspace.init(project)
+    for _ in range(2):
+        dispatch(ws, "a", "b")
+    assert [submit(ws, score, agent_id="a")["generation"] for score in (1, 2)] == [1, 2]
+
+
+def test_checks_and_corrections_belong_to_the_open_batch(project):
+    ws = Workspace.init(project)
+    dispatch(ws, "a", "b")
+
+    def pending():
+        return [d["agent_id"] for d in ws.status()["islands"]["island-legacy"]["pending_dispatches"]]
+
+    assert submit(ws, 4, agent_id="a", stage="smoke")["generation"] == 1 and pending() == ["a", "b"]
+    assert submit(ws, 4, agent_id="a")["generation"] == 1 and pending() == ["b"]
+    assert submit(ws, 3, agent_id="a", stage="proxy")["generation"] == 1
+    correction = submit(ws, 3, agent_id="a", wait=False)
+    submit(ws, 9, agent_id="b", stage="smoke")
+    assert correction["generation"] == 1 and pending() == ["b"]
+    ws.log_event("task_withdrawn", "ops", "b", {"generation": 1}, "island-legacy")
+    assert finished(ws) == []  # The correction is still queued.
+    ws.broker.run_worker()
+    assert finished(ws) == [(1, 0)]
+    # Without a batch, every request is a generation of its own, even while the previous one is queued.
+    assert [submit(ws, 2, agent_id=agent, wait=False)["generation"] for agent in "aab"] == [2, 3, 4]
+
+
+def test_first_allocation_respects_the_configured_bounds(project):
+    with (project / "darwinia.yaml").open("a") as file:
+        file.write("min_directed_weight: 0.1\nmax_directed_weight: 0.6\n")
+    ws = Workspace.init(project)
+    submit(ws, 1, island="lab", stage="smoke")
+    assert {name: i["directed_weight"] for name, i in ws.status()["islands"].items()} == {
+        "island-genesis": .6, "island-legacy": .6, "lab": .6}
+
+
+def test_compact_status_shows_distinct_trade_offs(project):
+    ws = Workspace.init(project)
+    for _ in range(3):
+        submit(ws, 1)
+    island = ws.status(compact=True)["islands"]["island-legacy"]
+    assert island["pareto_count"] == 3 and len(island["pareto"]) == 1
+    assert len(ws.status()["islands"]["island-legacy"]["pareto"]) == 3
+
+
+def test_genesis_refuses_code_from_other_islands(project):
+    ws = Workspace.init(project)
+    submit(ws, 1)
+    with pytest.raises(ValueError, match="archived on another island"):
+        submit(ws, 1, island="island-genesis")
+    assert submit(ws, 2, island="island-genesis")["valid"]
+    assert submit(ws, 2)["status"] == "cached"  # The other direction is allowed.
+
+
+def test_parents_can_be_named_by_their_short_id(project):
+    ws = Workspace.init(project)
+    parent = submit(ws, 1)["id"]
+    assert submit(ws, 2, parent_ids=[parent[:8]])["parent_ids"] == [parent]
+    with pytest.raises(ValueError, match="distinct"):
+        submit(ws, 3, parent_ids=[parent, parent[:8]])
+
+
+def test_autopsy_leaves_out_unevaluated_candidates(project):
+    ws = Workspace.init(project)
+    submit(ws, -1)
+    submit(ws, -2, wait=False)
+    assert [r["failure_reason"] for r in ws.autopsy()] == ["negative"]
+    with pytest.raises(ValueError, match="positive"):
+        ws.autopsy(limit=0)
+    with pytest.raises(ValueError, match="Unknown stage 'fast'"):
+        submit(ws, 1, stage="fast")
+
+
+def test_checkouts_are_confined_to_their_island(tmp_path):
+    from conftest import make_project
+    ws = Workspace.init(make_project(tmp_path / "project"))
+    seed = ws.archaeology.seed_legacy("seed_legacy.py")
+    lab, genesis = (Path(ws.worktree.create(island, island)["path"]) for island in ("lab", "island-genesis"))
+    for folder in (lab, ws.root):
+        with pytest.raises(ValueError, match="submitting worktree and island"):
+            Workspace.open(folder).submit(lab / "seed_legacy.py", island="island-legacy")
+    with pytest.raises(ValueError, match="submitting worktree and island"):
+        Workspace.open(lab).submit(ws.root / "seed_legacy.py", island="lab")
+    inside = Workspace.open(genesis)
+    for attempt in (
+        lambda: inside.sample("island-legacy", "exploit"), lambda: inside.status(island="island-legacy"),
+        lambda: inside.autopsy("island-legacy"), lambda: inside.log_event("note", "x", "y", island="lab"),
+        lambda: inside.mycelium, lambda: inside.worktree, lambda: inside.dashboard,
+    ):
+        with pytest.raises(ValueError):
+            attempt()
+    assert seed["id"] not in json.dumps([inside.status(), inside.autopsy()])
+
+    (ws.archive.state / "worktrees/unknown").mkdir()
+    with pytest.raises(ValueError, match="'unknown' is not registered"):
+        Workspace.open(ws.archive.state / "worktrees/unknown")

@@ -66,6 +66,10 @@ class ProjectConfig(Record):
     def primary(self) -> ObjectiveSpec:
         return next(obj for obj in self.objectives if obj.primary)
 
+    @property
+    def initial_directed_weight(self) -> float:
+        return max(self.min_directed_weight, min(self.max_directed_weight, 0.70))
+
     @model_validator(mode="after")
     def check_config(self) -> Self:
         if sum(o.primary for o in self.objectives) != 1:
@@ -93,7 +97,7 @@ class Candidate(Record):
     id: Identifier = Field(default_factory=new_id)
     code_sha256: Digest
     island: IslandName
-    generation: int = Field(default=0, ge=0)
+    generation: int = Field(default=0, ge=0, le=10**9)  # Beyond this, a bundle could exhaust SQLite integers.
     track: Track = "directed"
     role: Name = "mutator"
     tier: Tier = "human"

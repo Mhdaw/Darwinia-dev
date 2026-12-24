@@ -36,6 +36,7 @@ Darwinia-dev/
 │       ├── selection.py              # Pareto front, MAP-Elites grid, adaptive Dual-Track sampler
 │       ├── worktree.py               # Git worktree/branch lifecycle manager for parallel subagents
 │       ├── broker.py                 # Queued Verification Broker + cascade subprocess runner
+│       ├── guard.py                  # Stops an evaluator and its helpers when its broker ends
 │       ├── mycelium.py               # Cross-island / cross-repo bundle export, merge, bridge
 │       ├── archaeology.py            # Warm-start ingestion helper (Legacy/Genesis split)
 │       ├── dashboard.py              # Lightweight live local web dashboard server (stdlib HTTP + SSE/JSON)
@@ -85,8 +86,8 @@ Keep dependencies minimal, pure-Python, and universally installable inside a loc
 | Package | Purpose | Group |
 | :--- | :--- | :--- |
 | `pydantic>=2.7,<3.0` | Strict schemas, JSON/YAML serialization, validation | Core |
-| `typer>=0.12,<1.0` | Ergonomic CLI wrapping the SDK | Core |
-| `pyyaml>=6.0,<7.0` | `darwinia.yaml` and report-card parsing | Core |
+| `typer>=0.18,<1.0` | Ergonomic CLI wrapping the SDK | Core |
+| `pyyaml>=6.0.1,<7.0` | `darwinia.yaml` and report-card parsing | Core |
 | `filelock>=3.13,<4.0` | Cross-process queue locking for Verification Broker | Core |
 | `pytest>=8.0` | Unit & end-to-end verification suite | Dev |
 
@@ -127,11 +128,13 @@ All models use Pydantic v2 (`ConfigDict(extra="forbid")`).
 | `min_improvement_pct` | `float` | `0.0` | Minimum cumulative primary gain in percent. Use `0.5` for real runs. Zero preserves Pareto-based resets. |
 | `min_directed_weight` | `float` | `0.25` | Floor for Agent-Orchestrated track weight |
 | `max_directed_weight` | `float` | `0.80` | Ceiling for Agent-Orchestrated track weight |
-| `max_broker_workers` | `int` | `1` | Default `1` for uncontended timing |
+| `max_broker_workers` | `int` | `1` | Must be `1`. Evaluations never overlap, which keeps timings comparable |
 
 ### `EvalResult` (Strict JSON Contract Returned by `eval.py`)
 
 `eval.py` is invoked as: `python eval.py --candidate <path> --stage <smoke|proxy|full>`
+
+The working directory is the project root. The evaluator must remove its own folder from `sys.path` and change into the candidate's folder before loading it, so that a score depends only on the archived snapshot. The digest lock covers `eval.py` alone, not the files it reads.
 
 It must print a single JSON object to stdout matching `EvalResult`:
 
@@ -189,9 +192,9 @@ It must print a single JSON object to stdout matching `EvalResult`:
 ### SQLite Schema (`archive.db`, WAL mode)
 
 * `candidates`: All fields of `Candidate` (JSON columns for `metrics`, `descriptors`, `diagnostics`, `parent_ids`; indexed on `island`, `code_sha256`, `valid`, `generation`, `agent_id`).
-* `jobs`: Verification Broker queue (`job_id`, `candidate_id`, `target_stage`, `priority`, `status` in `queued|running|done|failed|cached`, `enqueued_at`, `started_at`, `finished_at`, `error`).
+* `jobs`: Verification Broker queue (`job_id`, `candidate_id`, `target_stage`, `priority`, `status` in `queued|running|done|failed|cached`, `enqueued_at`, `started_at`, `finished_at`, `error`, `attempts`, and the submitter's interpreter in `python`).
 * `islands` stores per-island metadata (`island`, `quarantined` bool, `generation`, `stagnation_count`, nullable `stagnation_anchor`, `directed_weight`, `created_at`).
-* `worktrees` tracks isolated checkouts (`task_id`, `island`, `branch`, `path`, `agent_id`, `status` in `active|submitted|withdrawn|failed|cancelled|archived|pruned`, `created_at`). Each reservation in `dispatches` may reference one checkout by `task_id`.
+* `worktrees` tracks isolated checkouts (`task_id`, `island`, `branch`, `path`, `agent_id`, `status` in `creating|active|submitted|withdrawn|failed|cancelled|archived|pruning|pruned`, `created_at`). Each reservation in `dispatches` may reference one checkout by `task_id`.
 * `events`: Full structured `TelemetryEvent` log (also mirrored append-only to `.darwinia/telemetry.jsonl`).
 * `verified_facts`: Provenance-linked facts (`fact_id`, `statement`, `evidence_candidate_id`, `source_island`, `created_at`).
 
@@ -200,7 +203,8 @@ It must print a single JSON object to stdout matching `EvalResult`:
 1. **Per-Island Pareto Front**: Non-dominated sorting over `ProjectConfig.objectives` computed independently per island, enforcing **age/niche protection** for `island-genesis`.
 2. **MAP-Elites Grid**: Discretizes `descriptors` into niche cells and retains the best valid candidate per cell.
 3. **Adaptive Dual-Track Weighting**:
-   * `directed_weight` starts at `0.70`.
+   * `directed_weight` starts at `0.70`, or at the nearest configured limit.
+   * Seeds and imported results set `stagnation_anchor`. Only results of the island's own generations count as gains.
    * A qualifying gain resets `stagnation_count`, updates `stagnation_anchor` to the best primary score and raises `directed_weight` by 0.10 up to its cap. With a positive threshold, the directional primary gain must be positive and at least `abs(stagnation_anchor) * min_improvement_pct / 100`. The archive records all Pareto improvements independently.
    * On stagnation (`stagnation_count >= stagnation_window`): `directed_weight = max(min_directed_weight, directed_weight - 0.15)`.
    * Every weight adjustment emits a `weight_adjusted` telemetry event.
@@ -214,7 +218,7 @@ Prevents parallel subagent file/index collisions while sharing one central archi
 * `list(active_only=True)`: Lists active worktrees, owners, and branches.
 * `prune(task_id, delete_branch=False, force=False)` removes a clean submitted checkout through Git. Force permits dirty and unsubmitted managed worktrees. Both paths preserve archived blobs and validate checkout ownership.
 * `prune_stale(force=True)` removes terminal checkouts and returns counts and any per-task errors.
-* **Root Resolution**: Any `darwinia` CLI/SDK command invoked *inside* a worktree automatically resolves back to the primary repository's `.darwinia/archive.db` and `.darwinia/broker.lock` (via `git rev-parse --git-common-dir`).
+* **Root Resolution**: Any `darwinia` CLI/SDK command invoked *inside* a worktree automatically resolves back to the primary repository's `.darwinia/archive.db` and `.darwinia/broker.lock` (via `git rev-parse --git-common-dir`). `init` therefore runs in the primary checkout only.
 
 ## 7. Queued Verification Broker (`src/darwinia/broker.py`)
 
@@ -223,12 +227,14 @@ Prevents parallel subagent file/index collisions while sharing one central archi
 3. **Priority Queue**: Ordered by `(priority ASC, enqueued_at ASC)` (`smoke=0`, `proxy=1`, `full=2`).
 4. **Cascade Execution**: Runs `smoke` → `proxy` → `full` sequentially with per-stage hard timeouts and early-kill on `valid=False`. Logs `stage_finished` telemetry events for every stage.
 5. **Locking**: `filelock.FileLock(".darwinia/broker.lock")` serializes worker execution across concurrent subagents and worktrees.
+6. **Interruption**: An evaluator and its helper processes end with their broker. The next worker moves an interrupted job to the end of the queue, and the job fails after three interrupted attempts.
+7. **Interpreter**: A job runs with the Python interpreter of the process that submitted it.
 
 ## 8. Mycelium Sync Layer (`src/darwinia/mycelium.py`)
 
 * **`export(out_path, islands=None, elites_only=True)`**: Packages candidates, immutable code blobs, lineage edges, and `verified_facts` into a portable `.tar.gz` bundle.
 * **`merge(bundle_path, target_island=None, reverify=False)`**: Idempotently imports foreign UUIDs, preserves source island provenance, and logs `mycelium_merged`.
-* **`bridge_candidates(island_a, island_b)`**: Surfaces crossover pairs where `island_b` outperforms `island_a` on any Pareto objective or diagnostic sub-case.
+* **`bridge_candidates(island_a, island_b)`**: Surfaces crossover pairs where `island_b` outperforms `island_a` on any Pareto objective or diagnostic sub-case, with the archived path of each candidate and the pairs with the most gains first.
 
 ## 9. Live Local Dashboard (`src/darwinia/dashboard.py` + `dashboard_ui.html`)
 
@@ -236,11 +242,12 @@ Implemented as the **final phase** (zero extra dependencies — Python stdlib `h
 
 * **Command**: `darwinia dashboard [--host 127.0.0.1] [--port 8765]`
 * **JSON API Endpoints** (read-only over SQLite WAL so it never blocks the Broker):
-  * `GET /api/overview`: Global & per-island stats, adaptive `directed_weight` vs `math_weight`, stagnation counters, broker queue depth, active worktrees.
+  * `GET /api/overview`: Global & per-island stats, adaptive `directed_weight` vs `math_weight`, stagnation counters, broker queue depth, active worktrees, and the agents, roles and event types to filter by.
+  * `GET /api/latest`: Newest event ID and queue counts, for cheap polling between changes.
   * `GET /api/candidates`: Full filterable candidate table, Pareto flags, metrics, descriptors, parent links, and report-card metadata.
   * `GET /api/agents`: Per-agent / per-role / per-tier leaderboard (tasks run, valid rate, Pareto wins, avg runtime, active worktree, recent failures).
   * `GET /api/events?limit=200`: Live chronological telemetry stream (filterable by island, agent, role, event type).
-  * `GET /api/map_elites`: Niche occupancy matrix and Mycelium bridge alerts.
+  * `GET /api/map_elites`: Niche occupancy matrix and Mycelium bridge alerts (up to 50 per pair of islands, with the total in `bridge_count`).
 * **Dashboard Views**:
   1. **Mission Control Header**: Active islands, Dual-Track weight bars, stagnation gauges, live Broker queue badge.
   2. **Pareto & Trajectory Plot**: Interactive SVG/Canvas scatter plot (Primary vs. Secondary/Runtime) + best-score-by-generation curve color-coded by island.
@@ -264,7 +271,8 @@ Implemented as the **final phase** (zero extra dependencies — Python stdlib `h
 | `darwinia worktree create\|list\|prune\|prune-stale` | Manage isolated Git worktrees per parallel subagent task |
 | `darwinia broker status \| run` | Inspect queue depth or run worker loop |
 | `darwinia autopsy [--island X] [--limit 10] [--json]` | Summarize recent failures & bottlenecks |
+| `darwinia fact "<statement>" --evidence ID` | Record a domain fact backed by a passing full result |
 | `darwinia log --type T --role R --agent ID --payload '{...}'` | Log custom orchestrator/investigator telemetry events |
-| `darwinia mycelium export \| merge \| bridge` | Cross-island and cross-teammate synchronization |
+| `darwinia mycelium export \| merge \| bridge` | Cross-island and cross-teammate synchronization (`bridge` prints 10 pairs unless given `--limit`) |
 | `darwinia archaeology seed <file> --island island-legacy --hypothesis "..."` | Seed Gen-0 legacy baselines through immutable `eval.py` |
 | `darwinia dashboard [--port 8765]` | Launch live local observability dashboard |

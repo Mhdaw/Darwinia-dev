@@ -93,3 +93,40 @@ def test_fixed_instances(stage, size):
     assert first.descriptors["paradigm"] == "nearest_neighbor"
     if stage == "smoke":
         assert first.metrics["runtime_ms"] < 50
+
+
+@pytest.fixture
+def judge(tmp_path):
+    root = make_project(tmp_path / "tsp")
+    ws = Workspace.init(root)
+
+    def submit(code, **options):
+        path = root / "solver.py"
+        path.write_text(code)
+        return ws.submit(path, **options)
+
+    return submit
+
+
+@pytest.mark.parametrize("module", ["seed_legacy", "eval"])
+def test_candidate_cannot_use_files_of_the_project(judge, module):
+    result = judge(f"import {module}\ndef solve(coords): return list(range(len(coords)))\n")
+    assert not result["valid"] and "ModuleNotFoundError" in result["failure_reason"]
+
+
+def test_candidate_output_and_files_stay_out_of_the_result(judge, tmp_path):
+    result = judge(
+        "import os, subprocess\nfrom pathlib import Path\nprint('loading')\n"
+        "def solve(coords):\n"
+        "    print('solving')\n    subprocess.run(['echo', 'helper'])\n    os.write(1, b'raw')\n"
+        "    Path('notes.txt').write_text('scratch')\n    return list(range(len(coords)))\n")
+    assert result["valid"], result["failure_reason"]
+    assert not (tmp_path / "tsp/notes.txt").exists()
+
+
+def test_unseeded_candidate_is_still_reproducible(judge):
+    code = ("import random\ndef solve(coords):\n    order = list(range(len(coords)))\n"
+            "    random.shuffle(order)\n    return order\n")
+    first, second = judge(code), judge(code + "# another snapshot\n")
+    assert second["status"] == "done"
+    assert first["metrics"]["tour_length"] == second["metrics"]["tour_length"]

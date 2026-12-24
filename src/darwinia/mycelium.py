@@ -1,7 +1,9 @@
 """Portable, content-checked island exchange and cross-island comparisons."""
 
+import gzip
 import io
 import tarfile
+import zlib
 from collections import defaultdict
 from graphlib import TopologicalSorter
 from pathlib import Path, PurePosixPath
@@ -12,7 +14,7 @@ from typing import Literal
 from pydantic import TypeAdapter
 
 from .models import Candidate, Digest, Identifier, IslandName, Name, Record
-from .selection import build_grid, cell_key, compute_pareto_front
+from .selection import Evolution, build_grid, cell_key, compute_pareto_front
 
 
 class _Fact(Record):
@@ -45,7 +47,7 @@ def _winning_keys(left, right, directions):
 
 
 def bridge_candidates(candidates, island_a, island_b, objectives):
-    """Compare B's full results to A's elites, including specialist sub-case wins."""
+    """Compare B's full results to A's elites, including specialist sub-case wins. Most wins come first."""
     if island_a == island_b:
         return []
     directions = {o.name: o.direction for o in objectives}
@@ -72,7 +74,14 @@ def bridge_candidates(candidates, island_a, island_b, objectives):
                     "candidate_a": a.id, "candidate_b": b.id,
                     "objectives": wins, "sub_scores": cases,
                 })
-    return matches
+    return sorted(matches, key=lambda m: -len(m["objectives"]) - len(m["sub_scores"]))
+
+
+def _anonymous(member):
+    """Leave the local account out of a file that goes to other people."""
+    member.uid = member.gid = 0
+    member.uname = member.gname = ""
+    return member
 
 
 def _read_bundle(path, staging):
@@ -86,15 +95,15 @@ def _read_bundle(path, staging):
         while (member := stream.next()) is not None:
             name = PurePosixPath(member.name)
             parts = name.parts
+            # Where backslashes separate folders, the second reading of the name finds other parts.
             if (len(parts) < 2 or parts[0] != "blobs" or parts[1] not in expected
-                    or ".." in parts or "\\" in member.name):
+                    or ".." in parts or Path(member.name).parts != parts):
                 raise ValueError(f"Unexpected bundle entry {member.name}")
             directory = staging / parts[1]
             if member.isfile() and len(parts) == 2:
                 # v1 bundles before extension support stored all single files as Python.
                 suffix = member.pax_headers.get("darwinia.suffix", ".py")
-                if ("\\" in suffix or "/" in suffix or "\0" in suffix
-                        or Path("candidate" + suffix).suffix != suffix):
+                if "\0" in suffix or Path("candidate" + suffix).suffix != suffix:
                     raise ValueError("Invalid candidate suffix in bundle")
                 dest = directory / ("candidate" + suffix)
             else:
@@ -105,8 +114,13 @@ def _read_bundle(path, staging):
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with dest.open("xb") as file:
                     copyfileobj(stream.extractfile(member), file)
+                if member.mode & 0o100:
+                    dest.chmod(0o755)
             else:
                 raise ValueError("Only ordinary files and directories may be imported")
+        # Digests protect the code. The checksum at the end of the file also covers the scores.
+        while stream.fileobj.read(65536):
+            pass
     return manifest
 
 
@@ -115,11 +129,15 @@ class Mycelium:
         self.archive = archive
         self.config = config
         self.broker = broker
+        self.evolution = Evolution(archive, config)
 
     def bridge(self, island_a, island_b):
-        return bridge_candidates(
-            self.archive.candidates(), island_a, island_b, self.config.objectives
-        )
+        candidates = self.archive.candidates()
+        matches = bridge_candidates(candidates, island_a, island_b, self.config.objectives)
+        used = {match[key] for match in matches for key in ("candidate_a", "candidate_b")}
+        paths = {c.id: str(self.archive.blob_path(c.code_sha256)) for c in candidates if c.id in used}
+        return [{**match, "path_a": paths[match["candidate_a"]], "path_b": paths[match["candidate_b"]]}
+                for match in matches]
 
     bridge_candidates = bridge
 
@@ -184,27 +202,35 @@ class Mycelium:
         blobs = {c.code_sha256 for c in manifest.candidates}
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(out_path, "x:gz", dereference=True) as stream:
-            stream.addfile(info, io.BytesIO(data))
-            for digest in sorted(blobs):
-                source = self.archive.blob_path(digest)
-                if self.archive.digest(source) != digest:
-                    raise ValueError(f"Archived blob failed integrity check: {digest}")
-                arcname = f"blobs/{digest}"
-                if source.is_file():
-                    # Preserve the v1 tar layout, including the distinction between files
-                    # and single-entry directory blobs. PAX metadata travels with the file.
-                    member = stream.gettarinfo(str(source), arcname=arcname)
-                    member.pax_headers["darwinia.suffix"] = source.suffix
-                    with source.open("rb") as file:
-                        stream.addfile(member, file)
-                else:
-                    stream.add(source, arcname=arcname)
+        output = out_path.open("xb")
+        try:
+            # The default level 9 takes several times longer and saves about one percent.
+            with output, tarfile.open(fileobj=output, mode="w:gz", compresslevel=6) as stream:
+                stream.addfile(info, io.BytesIO(data))
+                for digest in sorted(blobs):
+                    with TemporaryDirectory() as temporary:
+                        self._add_blob(stream, digest, Path(temporary))
+        except BaseException:
+            out_path.unlink()  # Half a bundle is useless and would block the next attempt.
+            raise
         report = {"path": str(out_path), "candidates": len(manifest.candidates),
                   "blobs": len(blobs), "facts": len(manifest.facts)}
         with self.archive.transaction() as db:
             self.archive.emit(db, "mycelium_exported", payload=report)
         return report
+
+    def _add_blob(self, stream, digest, directory):
+        source = self.archive.checkout(digest, directory)
+        arcname = f"blobs/{digest}"
+        if source.is_file():
+            # Preserve the v1 tar layout, including the distinction between files
+            # and single-entry directory blobs. PAX metadata travels with the file.
+            member = _anonymous(stream.gettarinfo(source, arcname=arcname))
+            member.pax_headers["darwinia.suffix"] = source.suffix
+            with source.open("rb") as file:
+                stream.addfile(member, file)
+        else:
+            stream.add(source, arcname=arcname, filter=_anonymous)
 
     def _validate(self, manifest, target_island, reverify):
         if target_island is not None:
@@ -243,22 +269,22 @@ class Mycelium:
             staging = Path(temporary)
             try:
                 manifest = _read_bundle(bundle_path, staging)
-            except (tarfile.TarError, EOFError) as exc:
-                raise ValueError("Unreadable Mycelium bundle") from exc
+            except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
+                raise ValueError(f"Unreadable Mycelium bundle: {exc}") from exc
             ordered = self._validate(manifest, target_island, reverify)
-            blobs = {c.code_sha256 for c in ordered}
-            payloads = []
-            for digest in blobs:
+            payloads = {}
+            for digest in {c.code_sha256 for c in ordered}:
                 try:
                     path = self.archive.blob_content(staging / digest)
                 except FileNotFoundError as exc:
                     raise ValueError(f"Missing blob: {digest}") from exc
                 if self.archive.digest(path) != digest:
                     raise ValueError(f"Missing or corrupt blob: {digest}")
-                payloads.append(path)
-            for path in payloads:
-                self.archive.snapshot(path)
-        imported = facts = reverified = 0
+                payloads[digest] = path
+            for digest, path in payloads.items():
+                self.archive.snapshot(path, digest)
+        imported = facts = 0
+        jobs, changed = [], set()
         with self.archive.transaction() as db:
             # Check conflicts before committing any new candidates or job requests.
             for fact in manifest.facts:
@@ -279,7 +305,10 @@ class Mycelium:
                             or local.parent_ids != c.parent_ids):
                         raise ValueError(f"Conflicting candidate identity {c.id}")
                     # The transaction holds the writer lock across this check and enqueue.
-                    if db.execute("SELECT 1 FROM jobs WHERE candidate_id=?", (c.id,)).fetchone():
+                    job = db.execute("SELECT job_id,status FROM jobs WHERE candidate_id=?", (c.id,)).fetchone()
+                    if job:
+                        if reverify and job["status"] in ("queued", "running"):
+                            jobs.append(job["job_id"])  # An earlier merge was interrupted here.
                         continue
                     if not reverify:
                         # Repair pending imports from peers that predate export filtering.
@@ -287,6 +316,7 @@ class Mycelium:
                                 and (c.stage_reached != "none" or c.failure_reason)):
                             self.archive.update_result(db, c)
                             self.archive.emit(db, "mycelium_result_received", candidate=local)
+                            changed.add(local.island)
                         continue
                     candidate = local
                 else:
@@ -306,11 +336,13 @@ class Mycelium:
                 else:
                     self.archive.add_candidate(db, candidate, source_island=origin)
                     imported += 1
+                changed.add(candidate.island)
                 if reverify:
-                    self.broker.enqueue(db, candidate, "full")
-                    reverified += 1
-        if reverified:
-            self.broker.run_worker()
+                    jobs.append(self.broker.enqueue(db, candidate, "full"))
+            for island in changed:
+                self.evolution.rebase(db, island)
+        for job_id in jobs:  # Other agents may keep the queue busy long after these.
+            self.broker.run_worker(until_job_id=job_id)
 
         # Reverification can fail. Never promote facts whose local evidence failed.
         with self.archive.transaction() as db:
@@ -331,6 +363,6 @@ class Mycelium:
                     )
                     facts += 1
             report = {"imported": imported, "skipped": len(ordered) - imported,
-                      "facts": facts, "reverified": reverified}
+                      "facts": facts, "reverified": len(jobs)}
             self.archive.emit(db, "mycelium_merged", island=target_island, payload=report)
         return report

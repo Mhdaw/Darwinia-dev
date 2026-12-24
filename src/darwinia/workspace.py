@@ -1,14 +1,16 @@
 """Project-level API shared by coding harnesses and the CLI."""
 from pathlib import Path
 
-from .archive import Archive
+from .archive import Archive, columns
 from .archaeology import Archaeology
-from .broker import Broker
-from .config import load_config, lock_config, verify_evaluator
+from .broker import STAGES, Broker
+from .config import check_inputs, load_config, lock_config, verify_evaluator
 from .models import Candidate, ProjectConfig, new_id
 from .mycelium import Mycelium
-from .selection import Evolution, build_grid, compute_pareto_front, initial_anchor, stagnation_status
-from .worktree import WorktreeManager, resolve_root
+from .selection import (
+    Evolution, build_grid, compute_pareto_front, distinct, initial_anchor, open_batches, stagnation_status
+)
+from .worktree import WorktreeManager, primary_checkout, resolve_root
 
 GENESIS = "island-genesis"
 LEGACY = "island-legacy"
@@ -18,6 +20,9 @@ def summarize(archive, config, db, island=None, compact=False):
     """Build front and niche projections within a single consistent read."""
     query = "SELECT * FROM islands"
     args = ()
+    # A read-only dashboard can be the first opener of an older archive.
+    unsubmitted = "candidate_id IS NULL" + (
+        " AND withdrawn=0" if "withdrawn" in columns(db, "dispatches") else "")
     if island is not None:
         query += " WHERE island=?"
         args = (island,)
@@ -27,26 +32,27 @@ def summarize(archive, config, db, island=None, compact=False):
         candidates = archive.candidates(name, db)
         front = compute_pareto_front(candidates, config.objectives)
         grid = build_grid(candidates, config)
-        # A read-only dashboard can be the first opener of an older archive.
         anchor = dict(row).get("stagnation_anchor")
         if anchor is None and front:
-            pending = {r[0] for r in db.execute(
-                "SELECT generation FROM generations WHERE island=? AND closed=0", (name,)
-            )}
-            anchor = initial_anchor((c for c in candidates if c.generation not in pending), config)
+            waiting = open_batches(db, name)
+            anchor = initial_anchor((c for c in candidates if c.id not in waiting), config)
+        if compact:  # Replays of one result must not hide the other trade-offs.
+            shown = distinct(front, lambda c: tuple(c.metrics[o.name] for o in config.objectives))[:5]
+        else:
+            shown = front
         summary = {
             **dict(row), "quarantined": bool(row["quarantined"]),
             "math_weight": round(1 - row["directed_weight"], 12),
             **stagnation_status(config, anchor, row["stagnation_count"]),
             "pending_dispatches": [dict(task) for task in db.execute(
-                "SELECT generation,agent_id FROM dispatches WHERE island=? AND withdrawn=0 "
-                "AND candidate_id IS NULL ORDER BY generation,agent_id", (name,)
+                "SELECT generation,agent_id FROM dispatches WHERE island=? AND "
+                + unsubmitted + " ORDER BY generation,agent_id", (name,)
             )],
             "count": len(candidates), "valid_full": sum(
                 c.valid and c.stage_reached == "full" for c in candidates
             ),
             "niches": len(grid), "pareto_count": len(front),
-            "pareto": [{"id": c.id, "metrics": c.metrics} for c in (front[:5] if compact else front)],
+            "pareto": [{"id": c.id, "metrics": c.metrics} for c in shown],
         }
         if not compact:
             summary["map_elites"] = [
@@ -73,12 +79,17 @@ class Workspace:
         directory = Path(root).resolve()
         directory.mkdir(parents=True, exist_ok=True)
         project = directory if config is not None else resolve_root(directory)
+        primary = primary_checkout(directory)[0]
+        if primary != directory and (config is not None or not (project / ".darwinia/archive.db").is_file()):
+            # All checkouts share one workspace, whose files can differ from the ones here.
+            raise ValueError(f"This is a linked Git checkout. Run darwinia init in {primary}")
         if config is not None:
             import yaml
+            check_inputs(project, config)
             with (project / "darwinia.yaml").open("x", encoding="utf-8") as file:
                 yaml.safe_dump(config.model_dump(), file, sort_keys=False)
         config = lock_config(project)
-        archive = Archive(project)
+        archive = Archive(project, directed_weight=config.initial_directed_weight)
         with archive.transaction() as db:
             for island in (LEGACY, GENESIS):
                 archive.ensure_island(db, island)
@@ -105,12 +116,19 @@ class Workspace:
             raise ValueError("No initialized workspace here. Run darwinia init first.")
         config = load_config(project)
         verify_evaluator(project, config)
-        return cls(directory, Archive(project, readonly=readonly), config)
+        archive = Archive(project, readonly=readonly, directed_weight=config.initial_directed_weight)
+        return cls(directory, archive, config)
 
     def _owner(self, path):
-        if not path.is_relative_to(self.archive.state / "worktrees"):
+        """Find the managed checkout that contains a path."""
+        checkouts = self.archive.state / "worktrees"
+        if checkouts not in path.parents:
             return None
-        return next((w for w in self._worktree.list() if path.is_relative_to(w["path"])), None)
+        task = path.relative_to(checkouts).parts[0]
+        owner = next((w for w in self._worktree.list() if w["task_id"] == task), None)
+        if owner is None:  # Its island is unknown, so Genesis rules could not be applied.
+            raise ValueError(f"Checkout {task!r} is not registered here. Run from the project root.")
+        return owner
 
     def _scope(self, island):
         if self._managed and self._managed["island"] == GENESIS:
@@ -168,26 +186,33 @@ class Workspace:
             raise ValueError("Candidate must belong to the submitting worktree and island")
         if track == "seed" and (island == GENESIS or parent_ids):
             raise ValueError("Legacy seeds cannot have parents or enter Genesis")
+        if stage not in STAGES:
+            raise ValueError(f"Unknown stage {stage!r}. Use smoke, proxy or full.")
         verify_evaluator(self.root, self.config)
         digest = self.archive.snapshot(file)
         with self.archive.transaction() as db:
-            for parent_id in parent_ids or []:
-                parent = self.archive.get_candidate(parent_id, db)
-                if island == GENESIS and parent.island != GENESIS:
-                    raise ValueError("Genesis cannot inherit external parents")
+            parents = [self.archive.get_candidate(parent_id, db) for parent_id in parent_ids or []]
+            if island == GENESIS and any(parent.island != GENESIS for parent in parents):
+                raise ValueError("Genesis cannot inherit external parents")
+            if island == GENESIS and db.execute(
+                "SELECT 1 FROM candidates WHERE code_sha256=? AND island!=?", (digest, GENESIS)
+            ).fetchone():
+                raise ValueError("Genesis cannot receive code that is archived on another island")
             candidate_id = new_id()
-            generation = 0 if track == "seed" else self.evolution.assign(db, island, agent_id, candidate_id)
+            generation = 0 if track == "seed" else self.evolution.assign(
+                db, island, agent_id, candidate_id, owner["task_id"] if owner else None, stage)
             candidate = Candidate(
                 id=candidate_id, code_sha256=digest, island=island, generation=generation,
                 track=track, role=role, tier=tier, agent_id=agent_id,
-                worktree_branch=owner["branch"] if owner else None, parent_ids=parent_ids or [],
+                worktree_branch=owner["branch"] if owner else None, parent_ids=[p.id for p in parents],
                 hypothesis=hypothesis, mechanism_delta=mechanism_delta,
             )
             self.archive.add_candidate(db, candidate)
             job_id = self.broker.enqueue(db, candidate, stage)
             if owner:
                 if not db.execute("UPDATE worktrees SET status='submitted' "
-                                  "WHERE task_id=? AND status!='pruned'", (owner["task_id"],)).rowcount:
+                                  "WHERE task_id=? AND status NOT IN ('pruning','pruned')",
+                                  (owner["task_id"],)).rowcount:
                     raise ValueError("Worktree has already been pruned")
                 self.archive.emit(db, "worktree_submitted", candidate=candidate,
                                   payload={"task_id": owner["task_id"]})
@@ -210,7 +235,8 @@ class Workspace:
                     continue
                 results.append({"id": c.id, "island": c.island, "agent_id": c.agent_id,
                                 "stage": c.stage_reached, "failure_reason": c.failure_reason,
-                                "diagnostics": c.diagnostics})
+                                "diagnostics": c.diagnostics,
+                                "path": str(self.archive.blob_path(c.code_sha256))})
                 if len(results) >= limit:
                     break
             self.archive.emit(db, "autopsy_logged", island=island,
@@ -229,5 +255,5 @@ class Workspace:
                 event_type in {"task_failed", "task_cancelled"} and "generation" in payload
             ):
                 self.evolution.withdraw(db, island, payload.get("generation"), agent_id,
-                                        status=event_type.removeprefix("task_"))
+                                        event_type.removeprefix("task_"), payload.get("task_id"))
         return event.model_dump()

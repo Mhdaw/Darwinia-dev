@@ -11,7 +11,7 @@ Implement the **Darwinia** Python SDK + CLI engine inside `Darwinia-dev` strictl
 3. **Verbatim Skill Placement**: Copy the provided `SKILL.md` verbatim to `skills/darwinia/SKILL.md`. Do **not** paraphrase, shorten, or rewrite it.
 4. **Zero Network Calls & Zero Deletion**: No external API/HTTP calls anywhere in the package or tests. Never delete user files or archive blobs; the archive and `telemetry.jsonl` are strictly append-only.
 5. **Deterministic Tests**: All selection, sampling, and `toy_tsp` tests must use explicit RNG seeds and pass deterministically.
-6. **Clean Dependencies**: Only `pydantic>=2.7,<3.0`, `typer>=0.12,<1.0`, `pyyaml>=6.0,<7.0`, `filelock>=3.13,<4.0` in core dependencies, and `pytest>=8.0` in `[project.optional-dependencies].dev`. The live dashboard MUST use Python stdlib `http.server` + a self-contained HTML/CSS/JS file (zero Node/npm).
+6. **Clean Dependencies**: Only `pydantic>=2.7,<3.0`, `typer>=0.18,<1.0`, `pyyaml>=6.0.1,<7.0`, `filelock>=3.13,<4.0` in core dependencies, and `pytest>=8.0` in `[project.optional-dependencies].dev`. The live dashboard MUST use Python stdlib `http.server` + a self-contained HTML/CSS/JS file (zero Node/npm).
 
 ## Phased Build Plan
 
@@ -90,7 +90,7 @@ darwinia --help
 
 **Optional Cross-Harness Dry Run (Codex / Claude Code Verification)**: After `pytest -v` passes, spin up a temporary copy of `examples/toy_tsp/`, load `skills/darwinia/SKILL.md` into a secondary Codex or Claude Code session, and run 1 real generation (including `worktree create`, `submit`, `status --compact --json`, and opening `darwinia dashboard`) to verify the harness ergonomics end-to-end.
 
-Commit all code, tests, `examples/toy_tsp/`, `BLUEPRINT.md`, `AGENT_BUILD_BRIEF.md`, and verbatim `skills/darwinia/SKILL.md` to `Darwinia-dev`, push to trigger the Drive backup snapshot, and report only:
+Commit all code, tests, `examples/toy_tsp/`, `BLUEPRINT.md`, `AGENT_BUILD_BRIEF.md`, and verbatim `skills/darwinia/SKILL.md` to `Darwinia-dev`, push, dispatch the Drive snapshot workflow, and report only:
 
 1. `pytest -v` pass/fail summary (count + duration).
 2. Any deviations from `BLUEPRINT.md` (expected: none).

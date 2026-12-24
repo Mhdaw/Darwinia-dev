@@ -5,8 +5,11 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
-from contextlib import closing, contextmanager, nullcontext
+import time
+import warnings
+from contextlib import closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 
 from filelock import FileLock
@@ -30,7 +33,7 @@ CREATE INDEX IF NOT EXISTS candidate_agents ON candidates(agent_id);
 CREATE TABLE IF NOT EXISTS jobs (
   job_id TEXT PRIMARY KEY, candidate_id TEXT REFERENCES candidates(id),
   target_stage TEXT, priority INTEGER, status TEXT, enqueued_at TEXT,
-  started_at TEXT, finished_at TEXT, error TEXT
+  started_at TEXT, finished_at TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 0, python TEXT
 );
 CREATE INDEX IF NOT EXISTS job_priority ON jobs(status, priority, enqueued_at);
 CREATE TABLE IF NOT EXISTS stage_results (
@@ -67,6 +70,8 @@ CREATE TABLE IF NOT EXISTS dispatches (
 );
 """
 _JSON_FIELDS = ("parent_ids", "metrics", "descriptors", "diagnostics")
+# Entries that Git, Python and Finder add to a folder. They are not part of a candidate.
+_generated = (".git", "__pycache__", ".DS_Store")
 
 
 def encode(value):
@@ -85,8 +90,13 @@ def _event(row):
     return {**dict(row), "payload": json.loads(row["payload"])}
 
 
+def columns(db, table):
+    return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+
+
 class Archive:
-    def __init__(self, root: Path, *, readonly=False):
+    def __init__(self, root: Path, *, readonly=False, directed_weight=0.70):
+        self.directed_weight = directed_weight  # The starting allocation of a new island.
         self.root = Path(root).resolve()
         self.state = self.root / ".darwinia"
         self.db_path = self.state / "archive.db"
@@ -98,19 +108,32 @@ class Archive:
             return
         for directory in ("blobs", "worktrees", "mycelium"):
             (self.state / directory).mkdir(exist_ok=True, parents=True)
+        # Git operations in the project must never roll back or publish the archive.
+        with suppress(FileExistsError), (self.state / ".gitignore").open("x") as file:
+            file.write("*\n")
         with FileLock(str(self.state / "init.lock")):
             with closing(sqlite3.connect(self.db_path, timeout=30)) as db, db:
-                db.executescript(_SCHEMA)
-                db.execute("BEGIN IMMEDIATE")
-                if "stagnation_anchor" not in {r[1] for r in db.execute("PRAGMA table_info(islands)")}:
-                    db.execute("ALTER TABLE islands ADD COLUMN stagnation_anchor REAL")
-                dispatch_columns = {r[1] for r in db.execute("PRAGMA table_info(dispatches)")}
-                if "withdrawn" not in dispatch_columns:
-                    db.execute("ALTER TABLE dispatches ADD COLUMN withdrawn INTEGER DEFAULT 0")
-                if "task_id" not in dispatch_columns:
-                    db.execute("ALTER TABLE dispatches ADD COLUMN task_id TEXT")
-                    self._recover_worktree_links(db)
+                # Opening a current archive must not wait for whoever is writing to it.
+                if not ("stagnation_anchor" in columns(db, "islands")
+                        and {"attempts", "python"} <= columns(db, "jobs")
+                        and {"withdrawn", "task_id"} <= columns(db, "dispatches")):
+                    self._migrate(db)
             self.flush_events()
+
+    def _migrate(self, db):
+        db.executescript(_SCHEMA)
+        db.execute("BEGIN IMMEDIATE")
+        if "stagnation_anchor" not in columns(db, "islands"):
+            db.execute("ALTER TABLE islands ADD COLUMN stagnation_anchor REAL")
+        if "attempts" not in columns(db, "jobs"):
+            db.execute("ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        if "python" not in columns(db, "jobs"):
+            db.execute("ALTER TABLE jobs ADD COLUMN python TEXT")
+        if "withdrawn" not in columns(db, "dispatches"):
+            db.execute("ALTER TABLE dispatches ADD COLUMN withdrawn INTEGER DEFAULT 0")
+        if "task_id" not in columns(db, "dispatches"):
+            db.execute("ALTER TABLE dispatches ADD COLUMN task_id TEXT")
+            self._recover_worktree_links(db)
 
     @staticmethod
     def bind_worktree(db, island, agent_id):
@@ -131,28 +154,28 @@ class Archive:
 
     @classmethod
     def _recover_worktree_links(cls, db):
-        # Older archives recorded withdrawals only on dispatches. A reused
-        # agent ID alone is insufficient evidence to delete a newer checkout.
-        for task, island, agent, created in db.execute(
-            """SELECT task_id,island,COALESCE(agent_id,task_id),created_at
-               FROM worktrees WHERE status='active' ORDER BY rowid"""
+        # Older archives recorded withdrawals only on dispatches. A withdrawn
+        # checkout may be deleted later, so link one only when no other
+        # checkout of the same agent existed at the time.
+        for island, agent, ts, payload in db.execute(
+            "SELECT island,agent_id,ts,payload FROM events WHERE event_type='task_withdrawn' ORDER BY rowid"
         ).fetchall():
-            events = db.execute(
-                """SELECT payload FROM events WHERE event_type='task_withdrawn'
-                   AND island=? AND agent_id=? AND ts>=? ORDER BY rowid""",
-                (island, agent, created),
-            )
-            for (payload,) in events:
-                generation = json.loads(payload).get("generation")
-                if db.execute(
-                    """UPDATE dispatches SET task_id=? WHERE island=? AND agent_id=?
-                       AND generation=? AND withdrawn=1 AND task_id IS NULL""",
-                    (task, island, agent, generation),
-                ).rowcount:
-                    db.execute("UPDATE worktrees SET status='withdrawn' WHERE task_id=?", (task,))
-                    break
-            else:
-                cls.bind_worktree(db, island, agent)
+            checkouts = db.execute(
+                """SELECT task_id FROM worktrees w WHERE island=? AND COALESCE(agent_id,task_id)=?
+                   AND created_at<=? AND status='active'
+                   AND NOT EXISTS (SELECT 1 FROM dispatches d WHERE d.task_id=w.task_id)""",
+                (island, agent, ts),
+            ).fetchall()
+            if len(checkouts) == 1 and db.execute(
+                """UPDATE dispatches SET task_id=? WHERE island=? AND agent_id=?
+                   AND generation=? AND withdrawn=1 AND task_id IS NULL""",
+                (*checkouts[0], island, agent, json.loads(payload).get("generation")),
+            ).rowcount:
+                db.execute("UPDATE worktrees SET status='withdrawn' WHERE task_id=?", checkouts[0])
+        for island, agent in db.execute(
+            "SELECT island,COALESCE(agent_id,task_id) FROM worktrees WHERE status='active' ORDER BY rowid"
+        ).fetchall():
+            cls.bind_worktree(db, island, agent)
 
     @contextmanager
     def read(self):
@@ -162,10 +185,10 @@ class Archive:
             yield db
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, timeout=30):
         if self.readonly:
             raise RuntimeError("Read-only archive")
-        with closing(sqlite3.connect(self.db_path, timeout=30)) as db, db:
+        with closing(sqlite3.connect(self.db_path, timeout=timeout)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE")
@@ -174,42 +197,58 @@ class Archive:
         self.flush_events()
 
     def flush_events(self):
-        """Resume from the last mirrored UUID under a separate cross-process lock."""
+        """Bring the JSONL mirror up to date under a separate cross-process lock."""
         if self.readonly:
             raise RuntimeError("Read-only archive")
-        with FileLock(str(self.state / "telemetry.lock")), self.read() as db:
-            with self.telemetry.open("a+b") as log:
-                end = log.seek(0, os.SEEK_END)
-                cursor = 0
+        try:
+            with FileLock(str(self.state / "telemetry.lock")), self.read() as db:
+                try:
+                    self._mirror(db)
+                except (ValueError, KeyError, TypeError):
+                    # SQLite holds every event, so an unreadable mirror is set aside and written again.
+                    damaged = self.state / f"telemetry.damaged-{time.time_ns()}.jsonl"
+                    self.telemetry.rename(damaged)
+                    self._mirror(db)
+                    warnings.warn(f"Rebuilt {self.telemetry}. The unreadable file is now {damaged}", stacklevel=2)
+        except OSError as error:
+            # The events are already committed. Failing here would make the caller repeat its command.
+            warnings.warn(f"Events are missing from {self.telemetry} until the next command: {error}",
+                          stacklevel=2)
+
+    def _mirror(self, db):
+        """Resume from the last mirrored UUID, completing a torn final line."""
+        with self.telemetry.open("a+b") as log:
+            end = log.seek(0, os.SEEK_END)
+            cursor = 0
+            partial = b""
+            if end:
+                # Include the entire final line and its predecessor for torn writes.
+                offset = end
+                tail = b""
+                while offset and tail.count(b"\n") < 2:
+                    size = min(offset, 8192)
+                    offset -= size
+                    log.seek(offset)
+                    tail = log.read(size) + tail
+                lines = tail.split(b"\n")
+                partial = lines.pop()
+                if lines:
+                    event_id = json.loads(lines[-1])["event_id"]
+                    last = db.execute("SELECT rowid FROM events WHERE event_id=?", (event_id,)).fetchone()
+                    if last is None:
+                        raise ValueError("Telemetry is not from this archive")
+                    cursor = last[0]
+            for row in db.execute("SELECT * FROM events WHERE rowid>? ORDER BY rowid", (cursor,)):
+                line = (encode(_event(row)) + "\n").encode()
+                if not line.startswith(partial):
+                    raise ValueError("Inconsistent telemetry tail")
+                log.write(line[len(partial):])
                 partial = b""
-                if end:
-                    # Include the entire final line and its predecessor for torn writes.
-                    offset = end
-                    tail = b""
-                    while offset and tail.count(b"\n") < 2:
-                        size = min(offset, 8192)
-                        offset -= size
-                        log.seek(offset)
-                        tail = log.read(size) + tail
-                    lines = tail.split(b"\n")
-                    partial = lines.pop()
-                    if lines:
-                        event_id = json.loads(lines[-1])["event_id"]
-                        last = db.execute("SELECT rowid FROM events WHERE event_id=?", (event_id,)).fetchone()
-                        if last is None:
-                            raise RuntimeError("Telemetry is not from this archive")
-                        cursor = last[0]
-                for row in db.execute("SELECT * FROM events WHERE rowid>? ORDER BY rowid", (cursor,)):
-                    line = (encode(_event(row)) + "\n").encode()
-                    if not line.startswith(partial):
-                        raise RuntimeError("Inconsistent telemetry tail")
-                    log.write(line[len(partial):])
-                    partial = b""
-                if partial:
-                    raise RuntimeError("Telemetry contains an unknown trailing record")
-                log.flush()
-                if log.tell() != end:
-                    os.fsync(log.fileno())
+            if partial:
+                raise ValueError("Telemetry contains an unknown trailing record")
+            log.flush()
+            if log.tell() != end:
+                os.fsync(log.fileno())
 
     @staticmethod
     def emit(db, event_type, *, candidate=None, payload=None, **context):
@@ -240,8 +279,8 @@ class Archive:
     def ensure_island(self, db, island):
         created = db.execute("INSERT OR IGNORE INTO islands "
                              "(island,quarantined,generation,stagnation_count,directed_weight,created_at) "
-                             "VALUES(?,?,0,0,0.70,?)",
-                             (island, island == "island-genesis", now()))
+                             "VALUES(?,?,0,0,?,?)",
+                             (island, island == "island-genesis", self.directed_weight, now()))
         if created.rowcount:
             self.emit(db, "island_created", island=island)
 
@@ -274,11 +313,15 @@ class Archive:
             return [_candidate(row) for row in rows]
 
     def get_candidate(self, candidate_id, db=None):
+        """Look up a full ID, or the short form of at least eight characters that report cards use."""
         with self.read() if db is None else nullcontext(db) as conn:
-            row = conn.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
-            if row is None:
-                raise KeyError(candidate_id)
-            return _candidate(row)
+            rows = conn.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchall()
+            if not rows and len(candidate_id) >= 8:
+                rows = conn.execute("SELECT * FROM candidates WHERE substr(id,1,?)=?",
+                                    (len(candidate_id), candidate_id)).fetchall()
+            if len(rows) != 1:
+                raise KeyError(f"{'Ambiguous' if rows else 'Unknown'} candidate ID: {candidate_id}")
+            return _candidate(rows[0])
 
     def verified_facts(self, db=None):
         """Only currently valid full results may supply evidence to new agents."""
@@ -302,16 +345,18 @@ class Archive:
             return fact_id
 
     @staticmethod
-    def digest(path):
+    def digest(path, skip=()):
         path = Path(path)
         if path.is_symlink():
             raise ValueError("Cannot snapshot symbolic links")
         if path.is_file():
             return sha256_file(path)
         if not path.is_dir():
-            raise FileNotFoundError(path)
+            raise FileNotFoundError(f"No such file or directory: {path}")
         digest = hashlib.sha256(b"darwinia-directory-v1\0")
         for entry in sorted(path.rglob("*")):
+            if not set(skip).isdisjoint(entry.relative_to(path).parts):
+                continue
             if entry.is_symlink() or not (entry.is_file() or entry.is_dir()):
                 raise ValueError(f"Unsupported candidate entry {entry}")
             name = entry.relative_to(path).as_posix().encode()
@@ -340,36 +385,73 @@ class Archive:
             raise ValueError("Invalid snapshot digest")
         return self.blob_content(self.state / "blobs" / sha)
 
-    def snapshot(self, path):
+    def checkout(self, sha, directory: Path) -> Path:
+        """Copy a verified snapshot into a scratch directory as ordinary writable files."""
+        source = self.blob_path(sha)
+        # Older snapshots can include generated entries in their address. In any other snapshot
+        # these appeared later, because somebody ran the stored code in place.
+        skip = () if self.digest(source) == sha else _generated
+        target = directory / source.name
+        self._copy(source, target, skip)
+        if self.digest(target) != sha:
+            raise ValueError(f"Archived blob failed integrity check: {sha}")
+        for path in (target, *target.rglob("*")):
+            path.chmod(path.stat().st_mode | stat.S_IWUSR)
+        return target
+
+    @staticmethod
+    def _copy(source, target, skip):
+        if source.is_dir():
+            shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns(*skip))
+        else:
+            shutil.copy(source, target)
+
+    def _intact(self, sha):
+        """Return the stored snapshot, or None if it no longer matches its address."""
+        with suppress(OSError, ValueError):
+            stored = self.blob_path(sha)
+            if sha in (self.digest(stored), self.digest(stored, _generated)):
+                return stored
+
+    def snapshot(self, path, sha=None):
+        """Archive a candidate, or an imported blob whose complete content has the given address."""
         if self.readonly:
             raise RuntimeError("Read-only archive")
         path = Path(path)
         if self.state.is_relative_to(path.resolve()):
             raise ValueError("Candidate would contain its own archive")
-        sha = self.digest(path)
+        skip = () if sha else _generated
+        sha = sha or self.digest(path, skip)
         dest = self.state / "blobs" / sha
         with FileLock(str(self.state / "blobs.lock")):
-            if dest.exists():
-                stored = self.blob_path(sha)
-                if self.digest(stored) != sha:
-                    raise RuntimeError("Stored snapshot differs from its address")
+            stored = self._intact(sha) if dest.exists() else None
+            if stored is None:
+                if dest.exists():
+                    # These bytes match the address, so they can replace a copy that was changed on disk.
+                    dest.rename(self.state / f"damaged-{sha}-{time.time_ns()}")
+                with tempfile.TemporaryDirectory(dir=self.state) as tmp:
+                    stage = Path(tmp) / "blob"
+                    stage.mkdir()
+                    target = stage / ("candidate" + path.suffix if path.is_file() else "source")
+                    self._copy(path, target, skip)
+                    if self.digest(target) != sha:
+                        raise RuntimeError("Candidate changed during snapshot")
+                    stage.rename(dest)
+                stored = dest / target.name
+            elif path.is_file() and stored.suffix != path.suffix:
                 # The cache is keyed by content. Never route identical bytes to a different loader.
-                if path.is_file() and stored.suffix != path.suffix:
-                    raise ValueError(f"Identical content already archived with suffix {stored.suffix!r}")
-                return sha
-            with tempfile.TemporaryDirectory(dir=self.state) as tmp:
-                stage = Path(tmp) / "blob"
-                stage.mkdir()
-                if path.is_file():
-                    target = stage / ("candidate" + path.suffix)
-                    shutil.copyfile(path, target)
-                else:
-                    target = stage / "source"
-                    shutil.copytree(path, target, symlinks=True)
-                if self.digest(target) != sha:
-                    raise RuntimeError("Candidate changed during snapshot")
-                for file in stage.rglob("*"):
-                    if file.is_file():
-                        file.chmod(0o444)
-                stage.rename(dest)
+                message = f"Identical content already archived with suffix {stored.suffix!r}"
+                if skip:
+                    raise ValueError(message)
+                # A teammate's bundle must stay usable, and its scores do not depend on the local name.
+                warnings.warn(f"{message}, not {path.suffix!r}: {sha}", stacklevel=2)
+            # Bytes identify a candidate. Its files stay executable if any submission of them was.
+            for file in (stored, *stored.rglob("*")):
+                twin = path / file.relative_to(stored)
+                if file.is_file() and twin.is_file():
+                    executable = (file.stat().st_mode | twin.stat().st_mode) & stat.S_IXUSR
+                    mode = 0o555 if executable else 0o444
+                    if stat.S_IMODE(file.stat().st_mode) != mode:
+                        with suppress(PermissionError):  # Another user of the workspace may own it.
+                            file.chmod(mode)
         return sha

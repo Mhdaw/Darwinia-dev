@@ -1,0 +1,5 @@
+include AGENT_BUILD_BRIEF.md BLUEPRINT.md IMPLEMENTATION_PLAN.md
+graft examples
+graft skills
+graft tests
+global-exclude __pycache__ *.py[cod] .DS_Store

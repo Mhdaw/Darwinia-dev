@@ -1,7 +1,9 @@
-"""Local project copies shared by the end-to-end and dashboard tests."""
+"""Project copies and process helpers shared by several test modules."""
 import json
+import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -51,6 +53,22 @@ def cli(root, *args):
                             text=True, capture_output=True, timeout=30)
     assert result.returncode == 0, (args, result.stderr)
     return json.loads(result.stdout)
+
+
+def wait_until(condition, timeout=10):
+    """Wait for something that another process or thread brings about."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "The expected state was not reached"
+        time.sleep(0.02)
+
+
+def process_ended(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 def make_project(root):

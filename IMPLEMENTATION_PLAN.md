@@ -66,7 +66,7 @@ Build the archive first. Selection and verification can then be tested independe
 
 | Decision | Implemented behavior | Why it matters |
 | --- | --- | --- |
-| Generation boundary | Group dispatched tasks by island and generation using the dispatch log. Update weights once when all declared tasks finish. Treat an unbatched submission as a single-task generation. | A batch of five concurrent tasks must not consume five generations of stagnation. |
+| Generation boundary | Group dispatched tasks by island and generation using the dispatch log. Keep an agent's further submissions in its open batch. Update weights once when all declared tasks finish. Treat an unbatched submission as a single-task generation. | A batch of five concurrent tasks must not consume five generations of stagnation. |
 | Ranking eligibility | Use valid full results under the current evaluator for the primary front and grid. Retain partial results for diagnostics. A duplicate score vector alone gives no Pareto gain. | Smoke, proxy, and full use different instances. |
 | Genesis visibility | Use a clean base or restricted checkout that excludes Legacy solutions. Filter Genesis status, samples, autopsies, and parent ancestry. Keep Legacy–Genesis bridge details with the orchestrator and route mixed descendants to a nonquarantined island. | A normal checkout of the example would expose the Legacy solver even if sampling were filtered. |
 | Skill loading | Validate the YAML header and dispatch instructions in the canonical skill. | A single copy keeps the instructions and metadata in sync. |

@@ -1,10 +1,16 @@
 """Cross-workspace exchange, provenance and specialist discovery."""
 
+import gzip
 import io
+import json
+import os
+import subprocess
 import tarfile
+from pathlib import Path
 
 import pytest
 
+from darwinia import Workspace
 from darwinia.archive import Archive
 from darwinia.broker import Broker
 from darwinia.config import lock_config
@@ -263,3 +269,189 @@ def test_legacy_bundle_without_suffix_and_single_entry_directory(tmp_path):
     assert dest.merge(legacy)["imported"] == 2
     assert dest.archive.blob_path(candidate.code_sha256).name == "candidate.py"
     assert (dest.archive.blob_path(folder.code_sha256) / "candidate.cpp").is_file()
+
+
+def rewrite(source, target, change):
+    """Copy a bundle, letting the test replace a member or drop it by returning None."""
+    with tarfile.open(source) as src, tarfile.open(target, "w:gz") as out:
+        for member in src:
+            data = src.extractfile(member).read() if member.isfile() else b""
+            if changed := change(member, data):
+                member, data = changed
+                member.size = len(data)
+                out.addfile(member, io.BytesIO(data))
+    return target
+
+
+@pytest.mark.parametrize("name", [
+    "blobs/{}/../../escape", "/blobs/{}", "blobs/{}/a/../b", "other/{}", "blobs/" + "0" * 64,
+])
+def test_bundle_cannot_write_outside_its_blobs(tmp_path, name):
+    source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
+    candidate = add(source, LEGACY, 1, directory=True)
+    path = tmp_path / "sync.tar.gz"
+    source.export(path)
+
+    def rename(member, data):
+        if member.name.endswith("solver.py"):
+            member.name = name.format(candidate.code_sha256)
+        return member, data
+
+    with pytest.raises(ValueError, match="Unexpected bundle entry"):
+        dest.merge(rewrite(path, tmp_path / "bad.tar.gz", rename))
+    assert not dest.archive.candidates() and not list((dest.archive.state / "blobs").iterdir())
+
+
+def test_names_with_backslashes_survive_an_exchange(tmp_path):
+    source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
+    folder = tmp_path / "solver"
+    folder.mkdir()
+    (folder / "a\\b.txt").write_text("legal on POSIX")
+    candidate = Candidate(code_sha256=source.archive.snapshot(folder), island=LEGACY, stage_reached="full",
+                          valid=True, metrics={"score": 1, "time": 1}, descriptors={"family": "a"})
+    with source.archive.transaction() as db:
+        source.archive.add_candidate(db, candidate)
+    source.export(tmp_path / "sync.tar.gz")
+    assert dest.merge(tmp_path / "sync.tar.gz")["imported"] == 1
+    assert (dest.archive.blob_path(candidate.code_sha256) / "a\\b.txt").read_text() == "legal on POSIX"
+
+
+@pytest.mark.parametrize("damage", ["checksum", "cut", "scores"])
+def test_damaged_bundle_is_rejected(tmp_path, damage):
+    source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
+    add(source, LEGACY, 1)
+    path = tmp_path / "sync.tar.gz"
+    source.export(path)
+    data = bytearray(path.read_bytes())
+    if damage == "checksum":
+        data[-8] ^= 1
+    elif damage == "cut":
+        del data[-20:]
+    else:
+        # Change one digit in the scores and keep the old checksum, as a damaged disk would.
+        plain = gzip.decompress(data)
+        altered = plain.replace(b'"metrics":{"score":1.0', b'"metrics":{"score":9.0')
+        assert altered != plain
+        data = bytearray(gzip.compress(altered)[:-8] + data[-8:])
+    path.write_bytes(data)
+    with pytest.raises(ValueError, match="Unreadable Mycelium bundle"):
+        dest.merge(path)
+    assert not dest.archive.candidates()
+
+
+def test_conflicting_identities_import_nothing(tmp_path):
+    source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
+    known = add(source, LEGACY, 1)
+    add(source, LEGACY, 2)
+    other = Candidate(id=known.id, code_sha256="a" * 64, island=LEGACY)
+    with dest.archive.transaction() as db:
+        dest.archive.add_candidate(db, other)
+    source.export(tmp_path / "sync.tar.gz", elites_only=False)
+    with pytest.raises(ValueError, match="Conflicting candidate identity"):
+        dest.merge(tmp_path / "sync.tar.gz")
+    assert dest.archive.candidates() == [other]
+
+
+def test_failed_export_leaves_no_partial_file(tmp_path):
+    source = workspace(tmp_path / "s")
+    candidate = add(source, LEGACY, 1)
+    stored = source.archive.blob_path(candidate.code_sha256)
+    stored.chmod(0o644)
+    stored.write_text("damaged")
+    path = tmp_path / "sync.tar.gz"
+    with pytest.raises(ValueError, match="integrity"):
+        source.export(path)
+    assert not path.exists()
+    source.archive.snapshot(source.archive.root / f"{LEGACY}-1")
+    assert source.export(path)["blobs"] == 1
+
+
+def test_interrupted_reverification_resumes(tmp_path, monkeypatch):
+    source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d", 7)
+    candidate = add(source, LEGACY, 1)
+    source.archive.add_fact("Fixture supports this candidate", candidate.id)
+    path = tmp_path / "sync.tar.gz"
+    source.export(path)
+
+    def interrupt(**_):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dest.broker, "run_worker", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            dest.merge(path, reverify=True)
+    assert not dest.archive.get_candidate(candidate.id).valid
+    report = dest.merge(path, reverify=True)
+    assert (report["imported"], report["reverified"], report["facts"]) == (0, 1, 1)
+    assert dest.archive.get_candidate(candidate.id).metrics["score"] == 7
+    assert dest.merge(path, reverify=True)["reverified"] == 0
+
+
+def test_same_bytes_under_another_name_do_not_block_a_teammate(tmp_path):
+    source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
+    candidate = add(source, LEGACY, 1)
+    local = tmp_path / "solver.py"
+    local.write_text("value = 1\n")
+    dest.archive.snapshot(local)
+    source.export(tmp_path / "sync.tar.gz")
+    with pytest.warns(UserWarning, match="already archived with suffix '.py'"):
+        assert dest.merge(tmp_path / "sync.tar.gz")["imported"] == 1
+    assert dest.archive.blob_path(candidate.code_sha256).name == "candidate.py"
+
+
+def test_bundle_keeps_executables_and_leaves_out_the_local_account(tmp_path):
+    source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
+    folder = tmp_path / "solver"
+    folder.mkdir()
+    for name, mode in (("run.sh", 0o755), ("notes.txt", 0o644)):
+        (folder / name).write_text(name)
+        (folder / name).chmod(mode)
+    candidate = Candidate(code_sha256=source.archive.snapshot(folder), island=LEGACY, stage_reached="full",
+                          valid=True, metrics={"score": 1, "time": 1}, descriptors={"family": "a"})
+    with source.archive.transaction() as db:
+        source.archive.add_candidate(db, candidate)
+    add(source, LEGACY, 2)
+    path = tmp_path / "sync.tar.gz"
+    source.export(path)
+    with tarfile.open(path) as stream:
+        assert {(m.uid, m.gid, m.uname, m.gname) for m in stream} == {(0, 0, "", "")}
+    dest.merge(path)
+    copy = dest.archive.checkout(candidate.code_sha256, tmp_path)
+    assert os.access(copy / "run.sh", os.X_OK) and not os.access(copy / "notes.txt", os.X_OK)
+
+
+def test_strongest_bridges_come_first_with_paths(tmp_path):
+    ws = workspace(tmp_path / "local")
+    anchor = add(ws, LEGACY, 5)
+    add(ws, GENESIS, 1, time=4)
+    best = add(ws, GENESIS, 6, time=3, case=8)
+    pairs = ws.bridge(LEGACY, GENESIS)
+    assert [len(p["objectives"]) + len(p["sub_scores"]) for p in pairs] == [3, 1]
+    assert Path(pairs[0]["path_a"]).read_text() == "value = 5\n" and pairs[0]["candidate_a"] == anchor.id
+    assert Path(pairs[0]["path_b"]).read_text() == "value = 6\n" and pairs[0]["candidate_b"] == best.id
+    result = subprocess.run(["darwinia", "mycelium", "bridge", LEGACY, GENESIS, "--limit", "1", "--json"],
+                            cwd=ws.archive.root, capture_output=True, text=True, timeout=30)
+    assert json.loads(result.stdout) == pairs[:1] and "out of 2" in result.stderr
+
+
+def test_import_sets_the_baseline_and_earns_no_progress(tmp_path):
+    source, dest = workspace(tmp_path / "s"), workspace(tmp_path / "d")
+    # The peer numbers its generations independently, so this one matches the open local batch.
+    foreign = add(source, LEGACY, 20, time=1, parent=add(source, LEGACY, 2))
+    path = tmp_path / "sync.tar.gz"
+    source.export(path)
+    ws = Workspace.open(dest.archive.root)
+    solver = ws.root / "solver.py"
+    solver.write_text("value = 11")
+    ws.archaeology.seed_legacy(solver)
+    assert ws.status()["islands"][LEGACY]["stagnation_anchor"] == 12
+    ws.log_event("task_dispatched", "ops", "lead", {"agents": ["a"]}, LEGACY)
+    solver.write_text("value = 12")
+    ws.submit(solver, island=LEGACY, agent_id="a", wait=False)
+    ws.mycelium.merge(path)
+    assert ws.status()["islands"][LEGACY]["stagnation_anchor"] == 20
+    ws.broker.run_worker()  # The local score of 12 is worse than the imported one.
+    state = ws.status()["islands"][LEGACY]
+    assert (state["stagnation_count"], state["stagnation_anchor"]) == (1, 20)
+    assert [e["candidate_id"] for e in ws.archive.events(event_type="pareto_improved")] == []
+    assert state["pareto"][0]["id"] == foreign.id

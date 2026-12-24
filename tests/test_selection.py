@@ -249,3 +249,27 @@ def test_withdrawn_batch_is_neutral_and_slots_cannot_be_reused(config, tmp_path)
             "SELECT directed_weight,stagnation_count FROM islands WHERE island=?", (GENESIS,)
         ).fetchone()) == (0.70, 0)
     assert not archive.events(event_type="weight_adjusted")
+
+
+def test_parents_never_repeat_the_same_code(config):
+    same = {"code_sha256": "a" * 64}
+    rows = [candidate(1, 90, 2, **same), candidate(2, 90, 2, family="B", **same), candidate(3, 80, 1, family="C")]
+    for mode in ("exploit", "explore", "crossover"):
+        parents = sample(rows, config, GENESIS, mode, 3, seed=1)
+        assert sorted(c.code_sha256 for c in parents) == [f"{3:064x}", "a" * 64]
+    assert sample(rows[:2], config, GENESIS, "crossover", 2, seed=1) == []
+
+
+def test_equal_niches_share_their_sampling_history(config, tmp_path):
+    from darwinia.archive import Archive
+    from darwinia.selection import Evolution
+
+    archive = Archive(tmp_path)
+    evolution = Evolution(archive, config)
+    with archive.transaction() as db:
+        archive.add_candidate(db, candidate(1, 90, 2, family=1.0))
+        archive.add_candidate(db, candidate(2, 90, 2, family="B"))
+        # Earlier elites of the first niche reported the same value as a whole number.
+        for cell, draws in (("[1,0]", 50), ("[1.0,0]", 1), ('["B",0]', 10)):
+            db.execute("INSERT INTO sample_counts VALUES(?,?,?)", (GENESIS, cell, draws))
+    assert [c.descriptors["family"] for c in evolution.draw(GENESIS, "explore", 1, seed=1)] == ["B"]

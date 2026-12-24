@@ -116,7 +116,8 @@ footer{padding:8px 0 32px;color:var(--dim);font-size:12px}
 const $=id=>document.getElementById(id);
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const palette=['#73e5b4','#91aaff','#ffc179','#e799e0','#62d5ec','#fc918a'];
-const fmt=(n,d=4)=>Number.isFinite(n)?Number(n.toFixed(d)).toLocaleString('en-US',{maximumFractionDigits:d}):'—';
+const fmt=(n,d=4)=>!Number.isFinite(n)?'—':n&&Math.abs(n)<.001?String(Number(n.toPrecision(d))):Number(n.toFixed(d)).toLocaleString('en-US',{maximumFractionDigits:d});
+const text=value=>typeof value==='string'?value:JSON.stringify(value);
 const pct=n=>Math.round(n*100)+'%';
 const short=id=>esc(id?.slice(0,8));
 const title=s=>esc(s).replaceAll('_',' ');
@@ -125,7 +126,15 @@ const empty=s=>'<div class="empty">'+esc(s)+'</div>';
 const dot=color=>'<span class="dot" style="color:'+color+'"></span>';
 const clickable=id=>id?' data-id="'+esc(id)+'" tabindex="0" role="button"':'';
 const table=(heads,rows)=>rows.length?'<table><thead><tr>'+heads.map(h=>'<th>'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+rows.join('')+'</tbody></table>':empty('No matching records');
-let overview,candidates=[],agents=[],events=[],map,primary,secondary,colors={},paused=false,loading=false,tab='agents',selected=null;
+let overview,candidates=[],agents=[],events=[],map,seen,primary,secondary,colors={},paused=false,loading=false,tab='agents',selected=null;
+const drawn={};
+function draw(id,html){
+  // Unchanged areas keep their selected text. Changed ones get their keyboard focus back.
+  if(drawn[id]===html)return;
+  const active=document.activeElement,focused=$(id).contains(active)&&active.dataset.id;
+  $(id).innerHTML=drawn[id]=html;
+  if(focused)$(id).querySelector('[data-id="'+CSS.escape(focused)+'"]')?.focus({preventScroll:true});
+}
 const color=name=>colors[name]||palette[0];
 function options(id,values,label){
   const node=$(id),current=node.value;
@@ -144,6 +153,7 @@ function plot(rows,trend){
   if(ymin===ymax){const pad=Math.abs(ymin)*.05||1;ymin-=pad;ymax+=pad}
   const x=v=>72+((v-xmin)/(xmax-xmin))*422,y=v=>174-((v-ymin)/(ymax-ymin))*144;
   const metric=v=>Math.abs(v)>99999||(v&&Math.abs(v)<.001)?v.toExponential(1):fmt(v,3);
+  const dots=[];
   const out=['<svg viewBox="0 0 526 228" role="img" aria-label="'+(trend?'Best score by generation':'Pareto scatter plot')+'">'];
   out.push('<text x="8" y="12">'+title(primary.name)+'</text>');
   const ticks=gen?Math.min(xmax,4):4;
@@ -177,34 +187,39 @@ function plot(rows,trend){
     for(const {c,x:v,y:w} of marked){
       const fg=color(name),strong=trend||c.pareto;
       const hint=[name,c.agent_id,'Gen '+c.generation,primary.name+' '+fmt(w),secondary?secondary.name+' '+fmt(c.metrics[secondary.name]):''].join(' · ');
-      out.push('<circle cx="'+x(v)+'" cy="'+y(w)+'" r="'+(strong?5.4:4)+'" fill="'+(strong?fg:'#111720')+'" stroke="'+(strong?'#111720':fg)+'" stroke-width="1.8"'+clickable(c.id)+' aria-label="'+esc(hint)+'"><title>'+esc(hint)+'</title></circle>');
+      dots.push({strong,svg:'<circle cx="'+x(v)+'" cy="'+y(w)+'" r="'+(strong?5.4:4)+'" fill="'+(strong?fg:'#111720')+'" stroke="'+(strong?'#111720':fg)+'" stroke-width="1.8"'+clickable(c.id)+' aria-label="'+esc(hint)+'"><title>'+esc(hint)+'</title></circle>'});
     }
   }
-  return out.join('')+'</svg>';
+  // Frontier points come last, so that no other point can cover them.
+  return out.join('')+dots.sort((a,b)=>a.strong-b.strong).map(d=>d.svg).join('')+'</svg>';
+}
+function queueState(){
+  const queue=overview.broker;
+  draw('queue','<span class="pill">'+dot(queue.running?'#ffbf78':'#73e5b4')+'Broker '+(queue.running?'running':'idle')+' · '+queue.queue_depth+' queued'+(queue.interrupted?' · '+queue.interrupted+' interrupted':'')+'</span><span class="pill">'+overview.worktrees.length+' worktrees</span>');
 }
 function render(){
-  const islands=Object.values(overview.islands),queue=overview.broker;
+  const islands=Object.values(overview.islands);
   colors=Object.fromEntries(islands.map((i,n)=>[i.island,palette[n%palette.length]]));
   primary=overview.objectives.find(o=>o.primary);
   secondary=overview.objectives.find(o=>!o.primary);
   const rows=candidates.filter(c=>c.valid&&c.stage_reached==='full');
   const best=rows.sort((a,b)=>(a.metrics[primary.name]-b.metrics[primary.name])*(primary.direction==='minimize'?1:-1))[0];
   $('project').textContent=overview.project_name;
-  $('queue').innerHTML='<span class="pill">'+dot(queue.running?'#ffbf78':'#73e5b4')+'Broker '+(queue.running?'running':'idle')+' · '+queue.queue_depth+' queued</span><span class="pill">'+overview.worktrees.length+' active worktrees</span>';
+  queueState();
   const stats=[
     ['Best '+primary.name,fmt(best?.metrics[primary.name]),best?esc(best.agent_id)+' · '+islandName(best.island):'Awaiting results'],
     ['Candidates',candidates.length,rows.length+' valid at full stage'],
     ['Pareto elites',rows.filter(c=>c.pareto).length,islands.length+' islands'],
-    ['Occupied niches',map.cells.length,map.bridges.length+' bridge pairs']
+    ['Occupied niches',map.cells.length,map.bridge_count+' bridge pairs']
   ];
-  $('stats').innerHTML=stats.map(([k,v,s],i)=>'<div class="stat"><div class="label">'+title(k)+'</div><div class="value '+(i===0?'good':'')+'">'+v+'</div><div class="small muted">'+s+'</div></div>').join('');
-  $('legend').innerHTML=islands.map(i=>'<span>'+dot(color(i.island))+islandName(i.island)+'</span>').join('');
+  draw('stats',stats.map(([k,v,s],i)=>'<div class="stat"><div class="label">'+title(k)+'</div><div class="value '+(i===0?'good':'')+'">'+v+'</div><div class="small muted">'+s+'</div></div>').join(''));
+  draw('legend',islands.map(i=>'<span>'+dot(color(i.island))+islandName(i.island)+'</span>').join(''));
   $('direction').textContent=primary.direction==='minimize'?'Lower is better':'Higher is better';
-  $('scatter').innerHTML=plot(rows,false);
-  $('progress').innerHTML=plot(rows,true);
+  draw('scatter',plot(rows,false));
+  draw('progress',plot(rows,true));
   $('scatter-note').textContent='Filled points are on the frontier. Select a point to inspect it.';
   $('progress-note').textContent='Best full result so far for each island.';
-  $('tracks').innerHTML=islands.map(i=>{
+  draw('tracks',islands.map(i=>{
     const fg=color(i.island),tasks=overview.worktrees.filter(t=>t.island===i.island),stalled=i.stagnation_triggered;
     return '<section class="panel pad"><div class="row space"><h3>'+dot(fg)+esc(i.island)+'</h3><span class="tag">Gen '+i.generation+'</span></div>'+
       '<div class="bar"><i style="background:'+fg+';flex:'+i.directed_weight+'"></i><i style="background:#40536a;flex:'+i.math_weight+'"></i></div>'+
@@ -212,18 +227,18 @@ function render(){
       '<div class="row generation space small"><span class="'+(stalled?'bad':'muted')+'">Stagnation '+i.stagnation_count+' / '+i.stagnation_window+(stalled?' · Pivot required':' · Monitoring')+'</span><span>'+i.pareto_count+' Pareto · '+i.niches+' niches</span></div>'+
       '<div class="row space small muted"><span>'+title(primary.name)+' anchor <code>'+esc(i.stagnation_anchor??'—')+'</code></span><span>Minimum improvement '+esc(i.min_improvement_pct)+'%</span></div>'+
       tasks.map(t=>'<div class="small muted">'+esc(t.branch)+' · '+esc(t.agent_id||t.status)+'</div>').join('')+'</section>';
-  }).join('');
+  }).join(''));
   options('roles',agents.map(a=>a.role),'roles');
   options('tiers',agents.map(a=>a.tier),'tiers');
   results();
   $('axes').textContent=overview.descriptors.map(d=>d.name).join(' × ')||'Primary';
-  $('cells').innerHTML=map.cells.map(cell=>'<div class="item row space"'+clickable(cell.candidate_id)+'><span>'+dot(color(cell.island))+title(cell.cell.join(' / ')||'All')+'</span><span class="small muted">'+islandName(cell.island)+'</span><code>'+fmt(cell.metrics[primary.name])+'</code></div>').join('')||empty('No occupied niches yet');
-  $('bridgecount').textContent=map.bridges.length+' pairs';
-  $('bridges').innerHTML=map.bridges.map(b=>'<div class="item"><div class="row"><button'+clickable(b.candidate_a)+'>'+islandName(b.island_a)+' · '+short(b.candidate_a)+'</button>→<button'+clickable(b.candidate_b)+'>'+islandName(b.island_b)+' · '+short(b.candidate_b)+'</button></div><div class="muted small">Gains in '+title([...b.objectives,...b.sub_scores].join(', '))+'</div></div>').join('')||empty('No complementary improvements yet');
+  draw('cells',map.cells.map(cell=>'<div class="item row space"'+clickable(cell.candidate_id)+'><span>'+dot(color(cell.island))+title(cell.cell.join(' / ')||'All')+'</span><span class="small muted">'+islandName(cell.island)+'</span><code>'+fmt(cell.metrics[primary.name])+'</code></div>').join('')||empty('No occupied niches yet'));
+  $('bridgecount').textContent=(map.bridges.length<map.bridge_count?map.bridges.length+' of ':'')+map.bridge_count+' pairs';
+  draw('bridges',map.bridges.map(b=>'<div class="item"><div class="row"><button'+clickable(b.candidate_a)+'>'+islandName(b.island_a)+' · '+short(b.candidate_a)+'</button>→<button'+clickable(b.candidate_b)+'>'+islandName(b.island_b)+' · '+short(b.candidate_b)+'</button></div><div class="muted small">Gains in '+title([...b.objectives,...b.sub_scores].join(', '))+'</div></div>').join('')||empty('No complementary improvements yet'));
   options('islandFilter',islands.map(i=>i.island),'islands');
-  options('agentFilter',events.map(e=>e.agent_id),'agents');
-  options('roleFilter',events.map(e=>e.role),'roles');
-  options('typeFilter',events.map(e=>e.event_type),'types');
+  options('agentFilter',overview.event_filters.agent_id,'agents');
+  options('roleFilter',overview.event_filters.role,'roles');
+  options('typeFilter',overview.event_filters.event_type,'types');
   feed();
   if($('drawer').open)detail(selected);
 }
@@ -236,13 +251,13 @@ function results(){
   $('candidateTab').classList.toggle('active',tab!=='agents');
   if(tab==='agents'){
     const rows=agents.filter(a=>matches(a)&&(!query||a.agent_id.toLowerCase().includes(query)||a.candidate_ids.some(id=>ids.has(id))));
-    $('results').innerHTML=table(['Agent','Role / tier','Tasks','Valid','Pareto','Mean runtime','Worktree','Latest hypothesis'],rows.map(a=>{
+    draw('results',table(['Agent','Role / tier','Tasks','Valid','Pareto','Mean runtime','Worktree','Latest hypothesis'],rows.map(a=>{
       const c=active.filter(c=>a.candidate_ids.includes(c.id)).at(-1);
       return '<tr'+clickable(c?.id)+'><td>'+dot(color(c?.island))+esc(a.agent_id)+'</td><td>'+title(a.role)+' <span class="muted">'+esc(a.tier||'')+'</span></td><td>'+a.tasks+'</td><td>'+pct(a.valid_rate)+'</td><td class="good">'+a.pareto_wins+'</td><td>'+(a.avg_runtime_ms===null?'—':fmt(a.avg_runtime_ms,3)+' ms')+'</td><td>'+esc(a.active_worktree||'—')+'</td><td>'+esc(c?.hypothesis||'—')+'</td></tr>';
-    }));
+    })));
   }else{
-    $('results').innerHTML=table(['Candidate','Agent','Island','Gen','Stage','Result',primary.name,'Hypothesis'],active.reverse().map(c=>
-      '<tr'+clickable(c.id)+'><td><code>'+short(c.id)+'</code></td><td>'+esc(c.agent_id)+'</td><td>'+islandName(c.island)+'</td><td>'+c.generation+'</td><td>'+esc(c.stage_reached)+'</td><td>'+verdict(c)+'</td><td>'+fmt(c.metrics[primary.name])+'</td><td>'+esc(c.hypothesis)+'</td></tr>'));
+    draw('results',table(['Candidate','Agent','Island','Gen','Stage','Result',primary.name,'Hypothesis'],active.reverse().map(c=>
+      '<tr'+clickable(c.id)+'><td><code>'+short(c.id)+'</code></td><td>'+esc(c.agent_id)+'</td><td>'+islandName(c.island)+'</td><td>'+c.generation+'</td><td>'+esc(c.stage_reached)+'</td><td>'+verdict(c)+'</td><td>'+fmt(c.metrics[primary.name])+'</td><td>'+esc(c.hypothesis)+'</td></tr>')));
   }
 }
 function verdict(c){
@@ -251,23 +266,27 @@ function verdict(c){
   if(!c.failure_reason&&c.stage_reached==='none')return 'Pending';
   return '<span class="bad">Failed</span>';
 }
+const eventFilters=['island','agent','role','type'];
+function eventPath(){
+  const chosen=eventFilters.map(k=>[k,$(k+'Filter').value]).filter(([,value])=>value);
+  return 'events?'+new URLSearchParams([['limit',200],...chosen]);
+}
 function feed(){
-  const rows=events.filter(e=>['island','agent','role','type'].every(k=>!$(k+'Filter').value||e[({agent:'agent_id',type:'event_type'})[k]||k]===$(k+'Filter').value));
-  $('feed').innerHTML=table(['Time','Event','Island','Agent','Candidate','Details'],rows.reverse().map(e=>{
-    const p=e.payload,summary=p.failure_reason||[p.stage,p.status,p.generation!=null?'Gen '+p.generation:'',p.task_id].filter(Boolean).join(' · ')||JSON.stringify(p);
+  draw('feed',table(['Time','Event','Island','Agent','Candidate','Details'],events.toReversed().map(e=>{
+    const p=e.payload,summary=text(p.failure_reason||[p.stage,p.status,p.generation!=null?'Gen '+p.generation:'',p.task_id].filter(Boolean).join(' · ')||p);
     return '<tr'+clickable(e.candidate_id)+'><td><time>'+esc(new Date(e.ts).toLocaleTimeString())+'</time></td><td class="'+(p.failure_reason||e.event_type==='job_failed'?'bad':e.event_type==='pareto_improved'?'good':'')+'">'+title(e.event_type)+'</td><td>'+islandName(e.island||'—')+'</td><td>'+esc(e.agent_id||'—')+'</td><td><code>'+short(e.candidate_id)+'</code></td><td class="muted small" style="overflow-wrap:anywhere;max-width:400px">'+esc(summary.slice(0,125))+'</td></tr>';
-  }));
+  })));
 }
 function detail(id){
   const c=candidates.find(c=>c.id===id);
   if(!c)return;
   selected=id;
-  $('detail').innerHTML='<h3>'+dot(color(c.island))+esc(c.agent_id)+' · '+short(id)+' · '+verdict(c)+'</h3><p>'+esc(c.island)+' · Gen '+c.generation+' · '+esc(c.stage_reached)+'</p><p>'+title(c.role)+' / '+esc(c.tier)+' · '+title(c.track)+'</p>'+
+  draw('detail','<h3>'+dot(color(c.island))+esc(c.agent_id)+' · '+short(id)+' · '+verdict(c)+'</h3><p>'+esc(c.island)+' · Gen '+c.generation+' · '+esc(c.stage_reached)+'</p><p>'+title(c.role)+' / '+esc(c.tier)+' · '+title(c.track)+'</p>'+
     '<h3>Hypothesis</h3><p>'+esc(c.hypothesis||'—')+'</p><h3>Mechanism change</h3><p>'+esc(c.mechanism_delta||'—')+'</p>'+
     (c.failure_reason?'<h3 class="bad">Failure</h3><p>'+esc(c.failure_reason)+'</p>':'')+
     (c.parent_ids.length?'<h3>Parents</h3>'+c.parent_ids.map(p=>'<button'+clickable(p)+'>'+short(p)+'</button>').join(' '):'')+
     ['metrics','descriptors','diagnostics'].map(k=>'<h3>'+k[0].toUpperCase()+k.slice(1)+'</h3><pre>'+esc(JSON.stringify(c[k],null,2))+'</pre>').join('')+
-    '<h3>Candidate ID</h3><code>'+esc(c.id)+'</code>';
+    '<h3>Candidate ID</h3><code>'+esc(c.id)+'</code>');
   if(!$('drawer').open)$('drawer').showModal();
 }
 document.addEventListener('click',e=>{const el=e.target.closest('[data-id]');if(el)detail(el.dataset.id)});
@@ -276,24 +295,39 @@ $('close').onclick=()=>$('drawer').close();
 $('agentTab').onclick=()=>{tab='agents';results()};
 $('candidateTab').onclick=()=>{tab='candidates';if(overview)results()};
 for(const id of ['search','roles','tiers'])$(id).oninput=()=>{if(overview)results()};
-for(const id of ['islandFilter','agentFilter','roleFilter','typeFilter'])$(id).onchange=feed;
+for(const k of eventFilters)$(k+'Filter').onchange=async()=>{
+  const path=eventPath();
+  try{
+    const rows=await get(path);
+    if(path===eventPath()){events=rows;feed()}
+  }catch(error){seen=null;console.error(error)}
+};
 $('toggle').onclick=()=>{
   paused=!paused;$('toggle').textContent=paused?'Resume':'Pause';
   $('connection').textContent=paused?'Paused':'Connecting';
   if(!paused)refresh();
 };
+async function get(path){
+  const response=await fetch('/api/'+path,{cache:'no-store'});
+  if(!response.ok)throw Error(path);
+  return response.json();
+}
 async function refresh(){
   if(loading||paused||document.hidden)return;
   loading=true;
   try{
-    const responses=await Promise.all(['overview','candidates','agents','events?limit=200','map_elites'].map(async path=>{
-      const response=await fetch('/api/'+path,{cache:'no-store'});
-      if(!response.ok)throw Error(path);
-      return response.json();
-    }));
-    if(paused)return;
-    [overview,candidates,agents,events,map]=responses;
-    render();
+    // Every change records an event. Without a new one, only the queue can look different.
+    const latest=await get('latest'),path=eventPath();
+    if(!overview||latest.event_id!==seen){
+      const [o,c,a,m,e]=await Promise.all(['overview','candidates','agents','map_elites',path].map(get));
+      if(paused)return;
+      [overview,candidates,agents,map]=[o,c,a,m];
+      if(path===eventPath())events=e;
+      render();
+      seen=latest.event_id;
+    }
+    overview.broker=latest.broker;
+    queueState();
     $('clock').textContent=new Date().toLocaleTimeString();
     $('connection').innerHTML=dot('currentColor')+'Live';
   }catch(error){

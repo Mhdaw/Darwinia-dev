@@ -1,8 +1,12 @@
 """Command-line adapter for Darwinia's Workspace SDK."""
 import json
+import signal
 import sqlite3
+import warnings
+from contextlib import contextmanager
 from pathlib import Path
 from subprocess import SubprocessError
+from threading import current_thread, main_thread
 from typing import Annotated, Optional
 
 import typer
@@ -12,13 +16,35 @@ from yaml import YAMLError
 from .workspace import Workspace
 
 
+@contextmanager
+def _clean_exit():
+    """Clean up after a harness time limit or a closed terminal in the same way as after Ctrl+C."""
+    def stop(number, _):
+        raise SystemExit(128 + number)
+
+    numbers = []
+    if current_thread() is main_thread():
+        candidates = [getattr(signal, name, None) for name in ("SIGTERM", "SIGHUP")]
+        # An ignored signal, such as SIGHUP under nohup, stays ignored.
+        numbers = [n for n in candidates if n and signal.getsignal(n) is signal.SIG_DFL]
+    for number in numbers:
+        signal.signal(number, stop)
+    try:
+        yield
+    finally:
+        for number in numbers:
+            signal.signal(number, signal.SIG_DFL)
+
+
 class _CommandGroup(TyperGroup):
     """Report SDK failures and command-line usage errors at one boundary."""
 
     def invoke(self, ctx):
         json_errors = "--json" in ctx.args
         try:
-            return super().invoke(ctx)
+            with _clean_exit(), warnings.catch_warnings():
+                warnings.showwarning = lambda message, *_: typer.echo(f"Warning: {message}", err=True)
+                return super().invoke(ctx)
         except (typer.Abort, typer.Exit):
             raise
         except Exception as error:
@@ -26,9 +52,10 @@ class _CommandGroup(TyperGroup):
                 if not json_errors:
                     raise
                 message, code = error.format_message(), error.exit_code
-            elif isinstance(error, (ValueError, KeyError, RuntimeError, OSError,
+            elif isinstance(error, (ValueError, KeyError, RuntimeError, OSError, ArithmeticError,
                                     sqlite3.Error, SubprocessError, YAMLError)):
-                message, code = str(error), 1
+                # The text of a KeyError is its quoted argument.
+                message, code = str(error.args[0] if isinstance(error, KeyError) else error), 1
             else:
                 raise
             if json_errors:
@@ -116,6 +143,16 @@ def autopsy(
 ):
     """Inspect recent failures and bottlenecks."""
     _emit(Workspace.open().autopsy(island=island, limit=limit), as_json)
+
+
+@app.command()
+def fact(
+    statement: str,
+    evidence: Annotated[str, typer.Option(help="ID of a candidate with a passing full result.")],
+    as_json: JsonFlag = False,
+):
+    """Record a verified domain fact for new Genesis checkouts and team bundles."""
+    _emit({"fact_id": Workspace.open().archive.add_fact(statement, evidence)}, as_json)
 
 
 @app.command()
@@ -217,9 +254,17 @@ def merge_bundle(
 
 
 @mycelium.command("bridge")
-def bridge(island_a: str, island_b: str, as_json: JsonFlag = False):
+def bridge(
+    island_a: str, island_b: str,
+    limit: Annotated[int, typer.Option(min=1)] = 10,
+    as_json: JsonFlag = False,
+):
     """Find crossover opportunities where island B improves on island A."""
-    _emit(Workspace.open().mycelium.bridge(island_a, island_b), as_json)
+    pairs = Workspace.open().mycelium.bridge(island_a, island_b)
+    if len(pairs) > limit:
+        typer.echo(f"Showing the {limit} pairs with the most gains out of {len(pairs)}. "
+                   "Use --limit to see more.", err=True)
+    _emit(pairs[:limit], as_json)
 
 
 @archaeology.command("seed")

@@ -1,12 +1,14 @@
 """Git integration using only disposable local repositories."""
 
 import json
+import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from conftest import cli, make_project
+from conftest import cli, make_project, wait_until
 from darwinia import Workspace
 from darwinia.archive import Archive
 from darwinia.worktree import WorktreeManager, resolve_root
@@ -286,3 +288,247 @@ def test_old_withdrawal_does_not_prune_new_checkout(tmp_path):
     reopened = Workspace.open(ws.root)
     assert reopened.worktree.prune_stale(force=True)["pruned"] == 1
     assert [w["task_id"] for w in reopened.worktree.list()] == ["new"]
+
+
+def install_hook(root, folder, script):
+    """Run a script after every checkout, whatever hook folder the computer normally uses."""
+    folder.mkdir(exist_ok=True)
+    path = folder / "post-checkout"
+    path.write_text("#!/bin/sh\n" + script)
+    path.chmod(0o755)
+    git(root, "config", "core.hooksPath", str(folder))
+
+
+def test_moved_project_keeps_its_checkouts(tmp_path):
+    ws = Workspace.init(make_project(tmp_path / "before"))
+    ws.worktree.create("lab", "task")
+    root = ws.root.rename(tmp_path / "after")
+    tree = root / ".darwinia/worktrees/task"
+    ws = Workspace.open(root)
+    assert [w["path"] for w in ws.worktree.list()] == [str(tree)]
+    assert Workspace.open(tree).root == root
+    result = Workspace.open(tree).submit("seed_legacy.py", island="lab")
+    assert result["valid"] and result["worktree_branch"] == "darwinia/lab/task"
+    assert ws.worktree.prune("task", force=True)["status"] == "pruned"
+    assert not tree.exists() and "task" not in git(root, "worktree", "list", "--porcelain")
+
+
+def test_copied_project_leaves_the_original_alone(tmp_path):
+    ws = Workspace.init(make_project(tmp_path / "original"))
+    ws.worktree.create("lab", "task")
+    root = tmp_path / "copy"
+    shutil.copytree(ws.root, root, symlinks=True)
+    tree = root / ".darwinia/worktrees/task"
+    result = Workspace.open(tree).submit("seed_legacy.py", island="lab")
+    copy = Workspace.open(root)
+    assert [c.id for c in copy.archive.candidates()] == [result["id"]]
+    assert ws.archive.candidates() == []
+    with pytest.raises(ValueError, match="checked out"):
+        copy.worktree.prune("task", force=True)
+    assert Path(ws.worktree.list()[0]["path"], "problem.md").is_file()
+
+
+def test_checkout_survives_a_failing_hook(tmp_path):
+    manager = repository(tmp_path / "project")
+    install_hook(manager.archive.root, tmp_path / "hooks", "echo no network >&2; exit 1\n")
+    with pytest.warns(UserWarning, match="no network"):
+        record = manager.create("lab", "task")
+    assert record["status"] == "active" and Path(record["path"], "problem.md").is_file()
+    submitted(manager, "task")
+    assert manager.prune("task")["status"] == "pruned"
+
+
+def test_slow_checkout_does_not_block_other_commands(tmp_path):
+    manager = repository(tmp_path / "project")
+    started, release = tmp_path / "started", tmp_path / "release"
+    install_hook(manager.archive.root, tmp_path / "hooks",
+                 f"touch '{started}'\nwhile [ ! -e '{release}' ]; do sleep 0.05; done\n")
+    with ThreadPoolExecutor(1) as pool:
+        creation = pool.submit(manager.create, "lab", "slow")
+        try:
+            wait_until(started.exists)
+            with manager.archive.transaction(timeout=1) as db:
+                manager.archive.emit(db, "note")
+            assert [w["status"] for w in manager.list()] == ["creating"]
+        finally:
+            release.touch()
+        assert creation.result(timeout=10)["status"] == "active"
+
+
+def test_killed_creation_can_be_cleaned_up(tmp_path, monkeypatch):
+    manager = repository(tmp_path)
+    checkout = manager._checkout
+
+    def killed(*args):
+        checkout(*args)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(manager, "_checkout", killed)
+        manager.create("lab", "task")
+    assert [w["status"] for w in manager.list()] == ["creating"]
+    assert manager.prune_stale(force=True)["skipped"] == 1  # Another process may still be at work.
+    assert manager.prune("task", force=True)["status"] == "pruned"
+    assert not (tmp_path / ".darwinia/worktrees/task").exists()
+
+
+def test_failed_creation_can_be_repeated(tmp_path):
+    manager = repository(tmp_path)
+    with pytest.raises(ValueError, match="Cannot use base ref 'missing'"):
+        manager.create("lab", "task", base_ref="missing")
+    assert manager.list() == [] and not git(tmp_path, "branch", "--list", "darwinia/*")
+    git(tmp_path, "branch", "darwinia/lab/task")
+    with pytest.raises(RuntimeError, match="already exists"):
+        manager.create("lab", "task")
+    assert git(tmp_path, "branch", "--list", "darwinia/lab/task")  # Somebody else's branch.
+    git(tmp_path, "branch", "-d", "darwinia/lab/task")
+    assert manager.create("lab", "task")["status"] == "active"
+
+
+@pytest.mark.parametrize("folder", ["bare.git", "hub/.git"])
+def test_project_in_a_checkout_of_a_bare_repository(tmp_path, folder):
+    source, bare, root = make_project(tmp_path / "source"), tmp_path / folder, tmp_path / "main"
+    git(source, "clone", "-q", "--bare", str(source), str(bare))
+    git(bare, "config", "user.name", "Test")
+    git(bare, "config", "user.email", "test@localhost")
+    git(bare, "worktree", "add", str(root))
+    ws = Workspace.init(root)
+    assert ws.root == root
+    for island in ("lab", "island-genesis"):
+        assert Workspace.open(ws.worktree.create(island, island)["path"]).root == root
+
+
+def test_linked_checkout_shares_the_primary_workspace(tmp_path):
+    root, linked = make_project(tmp_path / "primary"), tmp_path / "linked"
+    git(root, "worktree", "add", str(linked))
+    with pytest.raises(ValueError, match=f"Run darwinia init in {root}"):
+        Workspace.init(linked)
+    assert not (root / ".darwinia").exists() and not (linked / ".darwinia").exists()
+    Workspace.init(root)
+    assert Workspace.init(linked).root == Workspace.open(linked).root == root
+
+
+def test_merged_branch_is_deleted_whatever_its_upstream(tmp_path):
+    manager = repository(tmp_path / "project")
+    root = manager.archive.root
+    git(root, "init", "-q", "--bare", str(tmp_path / "remote.git"))
+    git(root, "remote", "add", "origin", str(tmp_path / "remote.git"))
+    record = manager.create("lab", "task")
+    tree = Path(record["path"])
+    git(tree, "push", "-q", "-u", "origin", record["branch"])
+    (tree / "new.py").write_text("answer = 42")
+    git(tree, "add", "new.py")
+    git(tree, "commit", "-qm", "Improve the answer")
+    submitted(manager, "task")
+    with pytest.raises(RuntimeError, match="not in HEAD"):
+        manager.prune("task", delete_branch=True)
+    assert tree.is_dir() and manager.list()[0]["status"] == "submitted"
+    git(root, "merge", "-q", record["branch"])
+    manager.prune("task", delete_branch=True)
+    assert not tree.exists() and not git(root, "branch", "--list", record["branch"])
+
+
+def test_force_removes_read_only_folders(tmp_path):
+    manager = repository(tmp_path)
+    tree = Path(manager.create("lab", "task")["path"])
+    cache = tree / "modules/cache"
+    cache.mkdir(parents=True)
+    (cache / "module.txt").write_text("cached")
+    cache.chmod(0o555)
+    assert manager.prune("task", force=True)["status"] == "pruned"
+    assert not tree.exists()
+
+
+def test_locked_checkout_is_kept(tmp_path):
+    manager = repository(tmp_path)
+    tree = manager.create("lab", "task")["path"]
+    git(tmp_path, "worktree", "lock", tree)
+    with pytest.raises(ValueError, match="worktree unlock"):
+        manager.prune("task", force=True)
+    assert Path(tree, "problem.md").is_file() and manager.list()[0]["status"] == "active"
+
+
+@pytest.mark.parametrize("state", ["queued", "running"])
+def test_unfinished_job_protects_its_checkout(tmp_path, state):
+    ws = Workspace.init(make_project(tmp_path / "project"))
+    tree = Path(ws.worktree.create("lab", "task")["path"])
+    ws.submit(tree / "seed_legacy.py", island="lab", wait=False)
+    with ws.archive.transaction() as db:
+        db.execute("UPDATE jobs SET status=?", (state,))
+    assert ws.worktree.prune_stale(force=True)["skipped"] == 1 and tree.is_dir()
+    with ws.archive.transaction() as db:
+        db.execute("UPDATE jobs SET status='done'")
+    assert ws.worktree.prune_stale(force=True)["pruned"] == 1 and not tree.exists()
+
+
+def test_quick_check_leaves_its_checkout_in_use(tmp_path):
+    ws = Workspace.init(make_project(tmp_path / "project"))
+    ws.log_event("task_dispatched", "ops", "lead", {"agents": ["a"]}, "lab")
+    tree = Path(ws.worktree.create("lab", "task", agent_id="a")["path"])
+    ws.submit(tree / "seed_legacy.py", island="lab", agent_id="a", stage="smoke")
+    assert ws.worktree.prune_stale(force=True)["skipped"] == 1 and tree.is_dir()
+    ws.submit(tree / "seed_legacy.py", island="lab", agent_id="a")
+    assert ws.worktree.prune_stale(force=True)["pruned"] == 1
+
+
+def test_checkout_cannot_submit_while_it_is_removed(tmp_path):
+    ws = Workspace.init(make_project(tmp_path / "project"))
+    tree = Path(ws.worktree.create("lab", "task")["path"])
+    with ws.archive.transaction() as db:
+        db.execute("UPDATE worktrees SET status='pruning'")
+    with pytest.raises(ValueError, match="already been pruned"):
+        ws.submit(tree / "seed_legacy.py", island="lab")
+    assert ws.archive.candidates() == [] and ws.broker.status()["queued"] == 0
+
+
+def test_sweep_reports_failure_to_the_shell(tmp_path):
+    ws = Workspace.init(make_project(tmp_path / "project"))
+    tree = ws.worktree.create("lab", "task")["path"]
+    git(tree, "switch", "-qc", "other")
+    submitted(ws.worktree, "task")
+    result = subprocess.run(["darwinia", "worktree", "prune-stale", "--force", "--json"], cwd=ws.root,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 1 and list(json.loads(result.stdout)["errors"]) == ["task"]
+
+
+def test_checkout_uses_its_own_reservation(tmp_path):
+    ws = Workspace.init(make_project(tmp_path / "project"))
+    trees = {}
+    for task in ("first", "second"):
+        ws.log_event("task_dispatched", "ops", "lead", {"agents": ["a"]}, "lab")
+        trees[task] = Path(ws.worktree.create("lab", task, agent_id="a")["path"])
+    for task, generation in (("second", 2), ("first", 1)):
+        result = ws.submit(trees[task] / "seed_legacy.py", island="lab", agent_id="a")
+        assert result["generation"] == generation
+
+
+def test_withdrawal_marks_the_checkout_of_its_own_reservation(tmp_path):
+    ws = Workspace.init(make_project(tmp_path / "project"))
+    for task in ("first", "second"):
+        ws.log_event("task_dispatched", "ops", "lead", {"agents": ["a"]}, "lab")
+        ws.worktree.create("lab", task, agent_id="a")
+    ws.log_event("task_withdrawn", "ops", "a", {"generation": 1}, "lab")
+    assert {w["task_id"]: w["status"] for w in ws.worktree.list()} == {"first": "withdrawn", "second": "active"}
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_withdrawal_never_guesses_between_checkouts(tmp_path, named):
+    ws = Workspace.init(make_project(tmp_path / "project"))
+    ws.log_event("task_dispatched", "ops", "lead", {"agents": ["a"]}, "lab")
+    for task in ("one", "two"):
+        ws.worktree.create("lab", task, agent_id="a")
+
+    def withdraw(**payload):
+        ws.log_event("task_withdrawn", "ops", "a", {"generation": 1, **payload}, "lab")
+
+    if named:
+        with pytest.raises(ValueError, match="No unused checkout 'three'"):
+            withdraw(task_id="three")
+        assert ws.status()["islands"]["lab"]["pending_dispatches"]
+        withdraw(task_id="two")
+    else:
+        with pytest.warns(UserWarning, match="one, two"):
+            withdraw()
+    assert not ws.status()["islands"]["lab"]["pending_dispatches"]
+    assert {w["task_id"]: w["status"] for w in ws.worktree.list()} == {
+        "one": "active", "two": "withdrawn" if named else "active"}

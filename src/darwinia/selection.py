@@ -1,8 +1,9 @@
 """Pure selection policies. The workspace owns sampling history and events."""
 
 import json
+import warnings
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from decimal import Decimal
 from math import inf, isfinite, log, sqrt
@@ -120,6 +121,22 @@ def initial_anchor(candidates, config):
                  if c.valid and c.stage_reached == "full"), default=None)
 
 
+def open_batches(db, island):
+    """Map each submission to its generation until that generation has closed."""
+    return dict(db.execute(
+        "SELECT candidate_id,generation FROM dispatches JOIN generations USING(island,generation) "
+        "WHERE island=? AND closed=0 AND candidate_id IS NOT NULL", (island,)
+    ).fetchall())
+
+
+def distinct(candidates, key=lambda c: c.code_sha256):
+    """Keep the first candidate for each key, so repeats never crowd out alternatives."""
+    first = {}
+    for candidate in candidates:
+        first.setdefault(key(candidate), candidate)
+    return list(first.values())
+
+
 def _explore(grid, config, counts, rng, k):
     # UCB1 uses the current elite's normalized primary quality as the niche
     # reward estimate. A new niche always gets a turn before a visited one.
@@ -133,7 +150,7 @@ def _explore(grid, config, counts, rng, k):
         quality = (worst - costs[key]) / (worst - best) if worst != best else 0
         return (quality + sqrt(2 * log(total) / n) if n else inf, rng.random())
 
-    return [grid[key] for key in sorted(grid, key=priority, reverse=True)[:k]]
+    return distinct(grid[key] for key in sorted(grid, key=priority, reverse=True))[:k]
 
 
 def _crossover(local, others, config, rng, k):
@@ -152,16 +169,19 @@ def _crossover(local, others, config, rng, k):
                 score += 1
         return score, a.island != b.island
 
-    pairs = ((a, b) for a in local.values() for b in pool if a.id != b.id)
+    pairs = ((a, b) for a in local.values() for b in pool if a.code_sha256 != b.code_sha256)
     pair = max(pairs, key=lambda ab: (distance(*ab), rng.random()), default=None)
     if pair is None:
         return []
     chosen = list(pair[:k])
-    while len(chosen) < min(k, len(pool)):
-        remaining = (c for c in pool if c not in chosen)
-        chosen.append(max(remaining, key=lambda c: (
+    while len(chosen) < k:
+        used = {c.code_sha256 for c in chosen}
+        farthest = max((c for c in pool if c.code_sha256 not in used), key=lambda c: (
             min(distance(c, parent) for parent in chosen), rng.random()
-        )))
+        ), default=None)
+        if farthest is None:
+            break
+        chosen.append(farthest)
     return chosen
 
 
@@ -186,7 +206,7 @@ def sample(
     if mode == "exploit":
         front = compute_pareto_front(local, config.objectives)
         primary = config.primary
-        return sorted(front, key=lambda c: (_scores(c, [primary]), rng.random()))[:k]
+        return distinct(sorted(front, key=lambda c: (_scores(c, [primary]), rng.random())))[:k]
     grid = build_grid(local, config)
     if not grid:
         return []
@@ -204,9 +224,9 @@ class Evolution:
 
     def draw(self, island, mode, k, seed=None):
         with self.archive.transaction() as db:
-            counts = {tuple(json.loads(cell)): draws for cell, draws in db.execute(
-                "SELECT cell, draws FROM sample_counts WHERE island=?", (island,)
-            )}
+            counts = Counter()
+            for cell, draws in db.execute("SELECT cell, draws FROM sample_counts WHERE island=?", (island,)):
+                counts[tuple(json.loads(cell))] += draws  # 1 and 1.0 are stored apart but share a niche.
             scope = None if mode == "crossover" and island != "island-genesis" else island
             chosen = sample(self.archive.candidates(scope, db), self.config, island, mode, k, seed, counts)
             if mode == "explore":
@@ -237,18 +257,48 @@ class Evolution:
             self.archive.bind_worktree(db, island, agent)
         return generation
 
-    def assign(self, db, island, agent_id, candidate_id):
-        row = db.execute(
-            "SELECT generation FROM dispatches WHERE island=? AND agent_id=? AND candidate_id IS NULL "
-            "AND withdrawn=0 ORDER BY generation LIMIT 1", (island, agent_id)
-        ).fetchone()
-        generation = row[0] if row else self.dispatch(db, island, [agent_id])
-        db.execute("UPDATE dispatches SET candidate_id=? WHERE island=? AND generation=? AND agent_id=?",
-                   (candidate_id, island, generation, agent_id))
+    @staticmethod
+    def _reservation(db, island, agent_id, task_id):
+        """Find the free slot or the open batch that a submission belongs to."""
+        rows = db.execute(
+            "SELECT generation,agent_id,candidate_id,task_id,expected FROM dispatches "
+            "JOIN generations USING(island,generation) "
+            "WHERE island=? AND closed=0 AND withdrawn=0 ORDER BY generation", (island,)
+        ).fetchall()
+        free = [r for r in rows if r["agent_id"] == agent_id and r["candidate_id"] is None]
+        # A single-task generation has no other members, so its next submission starts a new one.
+        joined = [r for r in rows if r["candidate_id"] is not None and r["expected"] > 1]
+        if task_id and db.execute("SELECT 1 FROM dispatches WHERE task_id=?", (task_id,)).fetchone():
+            # A checkout uses its own reservation and batch, never a slot held by another checkout.
+            choices = [*(r for r in free if r["task_id"] == task_id),
+                       *(r for r in reversed(joined) if r["task_id"] == task_id),
+                       *(r for r in free if r["task_id"] is None)]
+        else:
+            choices = [*sorted(free, key=lambda r: r["task_id"] is not None),
+                       *(r for r in reversed(joined) if r["agent_id"] == agent_id)]
+        return choices[0] if choices else None
+
+    def assign(self, db, island, agent_id, candidate_id, task_id=None, stage="full"):
+        """Count a submission in its agent's open batch, or as a generation of its own."""
+        slot = self._reservation(db, island, agent_id, task_id)
+        if slot is not None and stage != "full":
+            return slot["generation"]  # A quick check leaves the reservation open for the full request.
+        if slot is None or slot["candidate_id"] is None:
+            generation = slot["generation"] if slot else self.dispatch(db, island, [agent_id])
+            db.execute("UPDATE dispatches SET candidate_id=?,task_id=COALESCE(?,task_id) "
+                       "WHERE island=? AND generation=? AND agent_id=?",
+                       (candidate_id, task_id, island, generation, agent_id))
+            return generation
+        # Another attempt at the same task joins its batch as an extra slot under the candidate's own ID.
+        generation = slot["generation"]
+        db.execute("UPDATE generations SET expected=expected+1 WHERE island=? AND generation=?",
+                   (island, generation))
+        db.execute("INSERT INTO dispatches(island,generation,agent_id,candidate_id,task_id) VALUES(?,?,?,?,?)",
+                   (island, generation, candidate_id, candidate_id, task_id))
         return generation
 
-    def withdraw(self, db, island, generation, agent_id, status="withdrawn"):
-        """Release one unused reservation in the caller's task_withdrawn transaction."""
+    def withdraw(self, db, island, generation, agent_id, status="withdrawn", task_id=None):
+        """Release one unused reservation, and mark its checkout for removal."""
         if type(generation) is not int or generation < 1:
             raise ValueError("Withdrawal requires a positive integer generation")
         changed = db.execute(
@@ -258,27 +308,56 @@ class Evolution:
         )
         if changed.rowcount != 1:
             raise ValueError("No unsubmitted slot for this island, generation and agent")
-        db.execute(
-            """UPDATE worktrees SET status=? WHERE status='active' AND task_id=(
-               SELECT task_id FROM dispatches WHERE island=? AND generation=? AND agent_id=?)""",
-            (status, island, generation, agent_id),
-        )
+        checkouts = [row[0] for row in db.execute(
+            """SELECT task_id FROM worktrees w WHERE status='active' AND island=? AND COALESCE(agent_id,task_id)=?
+               AND NOT EXISTS (SELECT 1 FROM dispatches d WHERE d.task_id=w.task_id
+                               AND NOT (d.generation=? AND d.agent_id=?)) ORDER BY rowid""",
+            (island, agent_id, generation, agent_id),
+        )]
+        if task_id is not None:
+            if task_id not in checkouts:
+                raise ValueError(f"No unused checkout {task_id!r} for this island and agent")
+            checkouts = [task_id]
+        if len(checkouts) == 1:
+            db.execute("UPDATE worktrees SET status=? WHERE task_id=?", (status, checkouts[0]))
+        elif checkouts:
+            # A marked checkout loses its uncommitted files in the next sweep, so never guess.
+            warnings.warn(f"{agent_id} has several open checkouts ({', '.join(checkouts)}), so none was marked "
+                          "for removal. Prune the abandoned one by its task ID.", stacklevel=2)
         self._close_ready(db, island)
 
     def finish(self, db, candidate):
         """Called inside the broker's terminal transaction, including cache hits."""
-        if candidate.generation == 0 and candidate.valid and candidate.stage_reached == "full":
-            # Warm starts establish a baseline without consuming a generation.
-            score = candidate.metrics[self.config.primary.name]
-            better = "min" if self.config.primary.direction == "minimize" else "max"
-            db.execute(
-                f"UPDATE islands SET stagnation_anchor={better}(COALESCE(stagnation_anchor,?),?) "
-                "WHERE island=? AND generation=0", (score, score, candidate.island),
-            )
+        if candidate.valid and candidate.stage_reached == "full" and not db.execute(
+            "SELECT 1 FROM dispatches WHERE candidate_id=?", (candidate.id,)
+        ).fetchone():
+            self.rebase(db, candidate.island)
         self._close_ready(db, candidate.island)
+
+    def rebase(self, db, island):
+        """Let seeds and imports set the baseline. Only this island's own batches earn progress."""
+        primary = self.config.primary.name
+        anchor = db.execute("SELECT stagnation_anchor FROM islands WHERE island=?", (island,)).fetchone()[0]
+        waiting = open_batches(db, island)
+        known = [c for c in self.archive.candidates(island, db)
+                 if c.valid and c.stage_reached == "full" and c.id not in waiting]
+        best = initial_anchor(known, self.config)
+        own = {row[0] for row in db.execute("SELECT candidate_id FROM dispatches WHERE island=?", (island,))}
+        # Small gains by local batches keep accumulating against an anchor that a result still supports.
+        if any(c.metrics[primary] == anchor for c in known) and any(
+            c.id in own and c.metrics[primary] == best for c in known
+        ):
+            return
+        if best != anchor:
+            db.execute("UPDATE islands SET stagnation_anchor=? WHERE island=?", (best, island))
+            self.archive.emit(db, "anchor_rebased", island=island,
+                              payload={"stagnation_anchor": best, "previous": anchor})
 
     def _close_ready(self, db, island):
         """A withdrawal or a terminal job may unblock more than one generation."""
+        front = None
+        batches = defaultdict(list)
+        waiting = open_batches(db, island)
         for generation, expected in db.execute(
             "SELECT generation,expected FROM generations WHERE island=? AND closed=0 ORDER BY generation",
             (island,),
@@ -295,26 +374,30 @@ class Evolution:
             db.execute("UPDATE generations SET closed=1 WHERE island=? AND generation=?", (island, generation))
             if not has_full:  # A fully withdrawn batch or only smoke/proxy requests.
                 continue
-            rows = [c for c in self.archive.candidates(island, db) if c.generation <= generation]
-            previous = {_scores(c, self.config.objectives) for c in rows
-                        if c.generation < generation and c.valid and c.stage_reached == "full"}
-            front = compute_pareto_front(rows, self.config.objectives)
-            gains = [c for c in front if _scores(c, self.config.objectives) not in previous]
+            if front is None:
+                # Imports keep their peer's generation number, so only the dispatch log says whose
+                # result this is. Everything outside the open batches is already known here.
+                known = []
+                for c in self.archive.candidates(island, db):
+                    (batches[waiting[c.id]] if c.id in waiting else known).append(c)
+                front = compute_pareto_front(known, self.config.objectives)
             old, stalls, anchor = db.execute(
                 "SELECT directed_weight,stagnation_count,stagnation_anchor FROM islands WHERE island=?",
                 (island,),
             ).fetchone()
             if anchor is None:
-                anchor = initial_anchor((c for c in rows if c.generation < generation), self.config)
+                anchor = initial_anchor(front, self.config)
+            previous = {_scores(c, self.config.objectives) for c in front}
+            front = compute_pareto_front([*front, *batches[generation]], self.config.objectives)
+            gains = [c for c in front if waiting.get(c.id) == generation
+                     and _scores(c, self.config.objectives) not in previous]
             # The front is primary-first. Only a completed generation can
             # advance the anchor. All Pareto gains still get their own events.
-            improved = False
-            if gains:
-                best = front[0].metrics[self.config.primary.name]
-                improved = (self.config.min_improvement_pct == 0
-                            or _meets_threshold(best, anchor, self.config))
-                if improved:
-                    anchor = best
+            improved = bool(gains) and (
+                self.config.min_improvement_pct == 0
+                or _meets_threshold(gains[0].metrics[self.config.primary.name], anchor, self.config))
+            if improved:
+                anchor = front[0].metrics[self.config.primary.name]
             weight, count = adjust_weight(old, stalls, improved, self.config)
             db.execute("UPDATE islands SET directed_weight=?,stagnation_count=?,stagnation_anchor=? "
                        "WHERE island=?", (weight, count, anchor, island))

@@ -8,8 +8,9 @@ on:
         required: false
         default: 'On-demand cloud repository snapshot'
 
+# Every branch syncs to the same Drive folder, so only one run may write to it.
 concurrency:
-  group: drive-snapshot-${{ github.ref }}
+  group: drive-snapshot
   cancel-in-progress: true
 
 jobs:
@@ -43,14 +44,16 @@ jobs:
           } > sync_payload/commit_logs/RECENT_COMMITS_INDEX.txt
 
           # 2. Generate individual commit log files: <Date-of-commit>-<commit-id>.txt
-          git log -n 50 --date=format:'%Y-%m-%d_%H-%M-%S' --pretty=format:"%cd %h %H" | while read -r date_str short_hash full_hash; do
+          git log -n 50 --date=format:'%Y-%m-%d_%H-%M-%S' --pretty=tformat:"%cd %h %H" | while read -r date_str short_hash full_hash; do
             if [ -n "$date_str" ] && [ -n "$short_hash" ]; then
               git show --stat -p "$full_hash" > "sync_payload/commit_logs/${date_str}-${short_hash}.txt"
             fi
           done
 
           # 3. Package complete Git bundle (full history & branches)
-          git bundle create sync_payload/git_bundle.bundle --all
+          # The checkout action keeps other branches as remote refs, which a clone of the bundle would drop.
+          git fetch --update-head-ok origin '+refs/heads/*:refs/heads/*'
+          git bundle create sync_payload/git_bundle.bundle --branches --tags HEAD
 
           # 4. Copy clean working directory files so Gemini/Agents can read the code directly
           mkdir -p sync_payload/files
